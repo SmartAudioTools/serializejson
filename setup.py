@@ -14,8 +14,16 @@ __location__ = os.path.dirname(os.path.realpath(__file__))
 README = "README.rst"
 CHANGELOG = "CHANGELOG.rst"
 # bibliothèque blosc2 patchée (rapidjson/blosc2_determinisme.patch), chargée
-# par dlopen depuis le dossier du module compilé (tools.py)
+# par dlopen depuis le dossier du module compilé (tools.py). Jamais suivie par
+# git ni mise dans le sdist : construite pour la machine qui installe, par
+# BLOSC2_SCRIPT (cibuildwheel le lance en before-all, build_ext s'il manque).
 BLOSC2_LIB = os.path.join("rapidjson", "libblosc2_serializejson.so")
+BLOSC2_SCRIPT = os.path.join("scripts", "construit_libblosc2_serializejson.sh")
+# SERIALIZEJSON_BLOSC2=aucun : installer sans la construire (pas de réseau,
+# pas de cmake) ; la compression passe alors par le paquet pip blosc2 s'il
+# est installé (extra « blosc2 », trames non déterministes), sinon lève
+# « needs a loadable libblosc2 » à l'usage
+BLOSC2_EXIGENCES = "bash, git, cmake, un compilateur C et l'accès réseau à github.com"
 
 
 def version():
@@ -43,7 +51,8 @@ define_macros = [("PYTHON_RAPIDJSON_VERSION", RAPIDJSON_VERSION)]
 compile_args = []
 link_args = []
 cxx = sysconfig.get_config_var("CXX")
-if cxx and "g++" in cxx:
+# tout compilateur unix (gcc, clang, c++) ; seul MSVC (CXX absent) est exclu
+if cxx:
     # Avoid warning about invalid flag for C++
     for varname in ("CFLAGS", "OPT"):
         value = sysconfig.get_config_var(varname)
@@ -54,8 +63,11 @@ if cxx and "g++" in cxx:
         "-O3", "-fno-semantic-interposition",
         "-pthread",  # thread d'écriture (writerthread.h)
     ]
-    # libsodium liée (build_ext_pgo) : ses symboles restent internes au module
-    link_args = ["-pthread", "-Wl,--exclude-libs,ALL"]
+    link_args = ["-pthread"]
+    if sys.platform.startswith("linux"):
+        # libsodium liée (build_ext_pgo) : ses symboles restent internes au
+        # module ; option de l'éditeur de liens GNU, refusée par celui de macOS
+        link_args.append("-Wl,--exclude-libs,ALL")
     if platform.machine() in ("x86_64", "AMD64"):
         # rapidjson.cpp pose RAPIDJSON_SSE42 : sans ce drapeau, un python aux
         # CFLAGS génériques (manylinux) refuse les intrinsèques SSE4.2
@@ -103,7 +115,18 @@ class build_ext_pgo(build_ext):
     def _copie_blosc2(self):
         source = os.path.join(__location__, BLOSC2_LIB)
         if not os.path.exists(source):
-            return
+            # le script ne sait construire que sous Linux (.so, nproc) : ailleurs,
+            # comme avant, on s'en passe (repli sur le paquet blosc2)
+            if os.environ.get("SERIALIZEJSON_BLOSC2") == "aucun" or not sys.platform.startswith("linux"):
+                return
+            try:
+                subprocess.check_call(["bash", os.path.join(__location__, BLOSC2_SCRIPT)])
+            except (OSError, subprocess.CalledProcessError) as erreur:
+                raise RuntimeError(
+                    f"construction de libblosc2 ({BLOSC2_SCRIPT}) échouée : {erreur}. "
+                    f"Elle exige {BLOSC2_EXIGENCES}. Pour installer sans elle : "
+                    "SERIALIZEJSON_BLOSC2=aucun (puis, pour compresser, pip install blosc2)."
+                ) from erreur
         destinations = {os.path.dirname(self.get_ext_fullpath("serializejson.rapidjson"))}
         # pip install -e : setuptools recopie le module compilé dans les sources
         # (serializejson/), mais pas cette lib, que tools.py cherche à côté de lui ;
@@ -127,11 +150,14 @@ if __name__ == "__main__":
         license="Prosperity Public License 3.0.0 and Patron License 1.0.0",
         keywords="pickle json serialize dump dumps rapidjson base64",
         packages=setuptools.find_packages(include=("serializejson", "serializejson.*")),
-        python_requires=">=3.10",
+        python_requires=">=3.12",
         install_requires=["apply"],
         extras_require={
             "dev": ["pytest", "numpy", "qtpy6", "PySide6"],
             "test": ["pytest", "numpy"],
+            # repli de compression quand libblosc2 du fork n'est pas construite
+            # (SERIALIZEJSON_BLOSC2=aucun) : trames valides, non déterministes
+            "blosc2": ["blosc2"],
         },
         project_urls={
             "Documentation": "https://smartaudiotools.github.io/serializejson",
@@ -146,8 +172,6 @@ if __name__ == "__main__":
             "Operating System :: POSIX :: Linux",
             "Programming Language :: C++",
             "Programming Language :: Python :: 3",
-            "Programming Language :: Python :: 3.10",
-            "Programming Language :: Python :: 3.11",
             "Programming Language :: Python :: 3.12",
             "Programming Language :: Python :: 3.13",
             "Programming Language :: Python :: 3.14",

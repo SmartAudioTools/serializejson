@@ -5,15 +5,28 @@
 # Le chiffrement ne dépend d'aucun paquet à télécharger : libsodium (clone épinglé dans libsodium/) est
 # LIÉE dans le module rapidjson, comme en natif (rapidjson/libsodium_statique.py).
 # Hors ligne : les outils viennent de scripts/installer_outils_wasm.sh (à lancer une fois, avec le réseau),
-# et les sources de lz4/zlib-ng/zstd du dossier _deps de la construction native de c-blosc2.
+# et les archives de lz4/zlib-ng/zstd du dossier _deps de la construction native de c-blosc2 (sha256 vérifiés).
+# SERIALIZEJSON_OUTILS_WASM : dossier des outils (défaut /DATA/Python/outils_wasm).
 # Les .so natifs de rapidjson/ ne sont pas touchés.
 set -euo pipefail
 
-OUTILS=/DATA/Python/outils_wasm
+OUTILS="${SERIALIZEJSON_OUTILS_WASM:-/DATA/Python/outils_wasm}"
 DEPOT="$(cd "$(dirname "$0")/.." && pwd)"
 SORTIE="$DEPOT/dist_wasm"
 TRAVAIL="$(mktemp -d)"
 trap 'rm -rf "$TRAVAIL"' EXIT
+
+# --- outils épinglés (scripts/installer_outils_wasm.sh les installe à ces versions)
+EMSDK_COMMIT=e566f7bdcc7735f44037911c24b87a58a3c93145
+EMSCRIPTEN_VERSION=4.0.9
+PYODIDE_BUILD_VERSION=0.39.1
+manque() { echo "$1 : relancer scripts/installer_outils_wasm.sh" >&2; exit 1; }
+[ "$(git -c safe.directory='*' -C "$OUTILS/emsdk" rev-parse HEAD)" = "$EMSDK_COMMIT" ] \
+    || manque "emsdk n'est pas au commit $EMSDK_COMMIT"
+[ "$(tr -d '"' < "$OUTILS/emsdk/upstream/emscripten/emscripten-version.txt")" = "$EMSCRIPTEN_VERSION" ] \
+    || manque "emscripten actif n'est pas $EMSCRIPTEN_VERSION"
+ls -d "$OUTILS"/venv-pyodide/lib/python3.*/site-packages/pyodide_build-"$PYODIDE_BUILD_VERSION".dist-info > /dev/null \
+    || manque "pyodide-build n'est pas $PYODIDE_BUILD_VERSION"
 
 source "$OUTILS/emsdk/emsdk_env.sh" > /dev/null
 export EM_CACHE="${EM_CACHE:-$OUTILS/em_cache_$(id -un)}"
@@ -30,11 +43,31 @@ export SIDE_MODULE_LDFLAGS="-O2 -g0 -s WASM_BIGINT -fwasm-exceptions -sSUPPORT_L
 # wasm refuse à la compilation du module (« not enough arguments on the stack »). Le symptôme est
 # trompeur : wasm-opt échoue au lien, et un lien en -O0 qui le contourne donne un module invalide,
 # que dlopen rejette au chargement — tools.py conclut alors « symboles blosc2 introuvables ».
+#
+# Sources vérifiées, jamais prises telles qu'elles traînent : c-blosc2/ au commit de
+# construit_libblosc2_serializejson.sh, modifié EXACTEMENT par rapidjson/blosc2_determinisme.patch ;
+# lz4/zlib-ng/zstd réextraites des archives que FetchContent a téléchargées pour la construction
+# native, après contrôle de leur sha256 (relevés le 28/12/2026 sur ces archives — lz4 concorde avec
+# le hash publié ; zlib-ng et zstd sont les archives de tag GitHub, sans hash publié).
 B="$DEPOT/c-blosc2"
-DEPS="$B/build/_deps"
-for d in lz4-src zlib_ng-src zstd-src; do
-    [ -d "$DEPS/$d" ] || { echo "manque $DEPS/$d : construire d'abord c-blosc2 en natif" >&2; exit 1; }
-done
+BLOSC2_COMMIT="$(sed -n 's/^BLOSC2_COMMIT=\([0-9a-f]*\).*/\1/p' "$DEPOT/scripts/construit_libblosc2_serializejson.sh")"
+[ "$(git -c safe.directory='*' -C "$B" rev-parse HEAD)" = "$BLOSC2_COMMIT" ] \
+    || { echo "c-blosc2/ n'est pas au commit $BLOSC2_COMMIT" >&2; exit 1; }
+git -c safe.directory='*' -C "$B" diff HEAD | cmp -s - "$DEPOT/rapidjson/blosc2_determinisme.patch" \
+    || { echo "c-blosc2/ ne porte pas exactement rapidjson/blosc2_determinisme.patch" >&2; exit 1; }
+DL="$B/build/_deps"
+DEPS="$TRAVAIL/deps"
+mkdir -p "$DEPS"
+while read -r nom archive somme; do
+    [ -f "$DL/$archive" ] || { echo "manque $DL/$archive : construire d'abord c-blosc2 en natif" >&2; exit 1; }
+    echo "$somme  $DL/$archive" | sha256sum --check --quiet \
+        || { echo "sha256 inattendu : $DL/$archive" >&2; exit 1; }
+    mkdir -p "$DEPS/$nom" && tar xzf "$DL/$archive" -C "$DEPS/$nom" --strip-components=1
+done <<'ARCHIVES'
+lz4-src lz4-subbuild/lz4-populate-prefix/src/v1.10.0.tar.gz 537512904744b35e232912055ccf8ec66d768639ff3abe5788d90d792ec5f48b
+zlib_ng-src zlib_ng-subbuild/zlib_ng-populate-prefix/src/2.3.3.tar.gz f9c65aa9c852eb8255b636fd9f07ce1c406f061ec19a2e7d508b318ca0c907d1
+zstd-src zstd-subbuild/zstd-populate-prefix/src/v1.5.7.tar.gz 37d7284556b20954e56e1ca85b80226768902e2edabd3b649e9e72c0c9012ee3
+ARCHIVES
 cmake -S "$B" -B "$TRAVAIL/blosc2" \
     -DCMAKE_TOOLCHAIN_FILE="$SITE/pyodide_build/tools/cmake/Modules/Platform/Emscripten.cmake" \
     -DCMAKE_CROSSCOMPILING_EMULATOR="$(command -v node)" \

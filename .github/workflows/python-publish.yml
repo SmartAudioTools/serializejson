@@ -3,6 +3,13 @@
 # confiance à CE fichier, dans l'environnement « pypi » — aucun mot de passe ni
 # jeton stocké. Ne pas renommer ce fichier sans mettre à jour la déclaration
 # sur pypi.org (Your projects > serializejson > Publishing).
+#
+# Rien n'est publié si le tag diffère de la version en tête de CHANGELOG.rst,
+# ni si la suite pytest échoue sur une seule roue (test-command de
+# cibuildwheel, pyproject.toml).
+#
+# Actions épinglées par SHA de commit (un tag se déplace) ; la version
+# lisible est en commentaire. Relevé le 28/12/2026 par l'API GitHub.
 
 name: Publication PyPI
 
@@ -11,22 +18,30 @@ on:
     tags: ["v*"]
 
 jobs:
-  roues_linux:
+  controle_version:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: pypa/cibuildwheel@v4.2.1
-      - uses: actions/upload-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - run: bash scripts/controle_version_tag.sh "$GITHUB_REF_NAME"
+
+  roues_linux:
+    needs: [controle_version]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - uses: pypa/cibuildwheel@e090b81e30c4d855ea63bf4b6e59204c09a101ae  # v4.2.1
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         with:
           name: roues-linux
           path: wheelhouse/*.whl
 
   sources:
+    needs: [controle_version]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
       - run: pipx run build --sdist
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         with:
           name: sources
           path: dist/*.tar.gz
@@ -38,8 +53,8 @@ jobs:
     permissions:
       id-token: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
         with:
           path: dist
           merge-multiple: true
-      - uses: pypa/gh-action-pypi-publish@release/v1
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086  # v1.14.3 (release/v1)

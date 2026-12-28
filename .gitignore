@@ -10,3 +10,12 @@ serializejson/*.so
 
 # roue WebAssembly du lecteur web SmartTeacher (scripts/construit_wasm.sh)
 dist_wasm/
+
+# construits pour la machine qui installe, jamais suivis (PUB-4, PUB-5) :
+# libblosc2 du fork (scripts/construit_libblosc2_serializejson.sh) et modules
+# des versions de python qui ne sont plus servies
+rapidjson/libblosc2_serializejson.so
+rapidjson/rapidjson.cpython-310-*.so
+rapidjson/rapidjson.cpython-311-*.so
+# régénérés par chaque construction (setup.py egg_info/sdist) : jamais suivis (DEP-4)
+*.egg-info/

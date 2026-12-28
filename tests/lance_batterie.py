@@ -7,6 +7,7 @@ Usage :  python3 tests/lance_batterie.py  [chemin_du_pdf]
 tests/rapport_batterie_<date>.pdf)
 """
 import datetime
+import os
 import platform
 import re
 import shutil
@@ -18,7 +19,9 @@ from pathlib import Path
 
 RACINE = Path(__file__).resolve().parent.parent
 VERSIONS = ["3.10.20", "3.11.15", "3.12.13", "3.13.14", "3.14.6"]
-VENV = "/DATA/Python/SmartPython/CachyOS/versions/SmartPython-{v}_2026-07-26/bin/python3"
+VENV = os.environ.get(
+    "SERIALIZEJSON_VENVS", "/DATA/Python/SmartPython/CachyOS/versions"
+) + "/SmartPython-{v}_2026-07-26/bin/python3"
 # les goldens régénérés à chaque run : seuls comptent les octets d'une run
 # fraîche, comparés ENTRE versions (times et pickle exclus : sorties de
 # pickle lui-même, différentes par version)
