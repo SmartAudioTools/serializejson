@@ -218,12 +218,10 @@ serializejson_builtins[types.FunctionType] = serializejson_function
 
 
 def serializejson_module(inst):
-    state = dict()
-    toRemove = ["__builtins__", "__file__", "__package__", "__name__", "__doc__"]
-    for key, value in inst.__dict__.items():
-        if key not in toRemove:
-            state[key] = value
-    return ("module", None, state)
+    # un module ne se sérialise pas (pickle le refuse aussi) : erreur claire au
+    # lieu de l'AttributeError de serializejson_function, et pas d'écriture
+    # de son état, qu'aucune voie de lecture ne savait reconstruire [API-5]
+    raise TypeError("cannot serialize module %r" % inst.__name__)
 
 
-serializejson_builtins[types.ModuleType] = serializejson_function
+serializejson_builtins[types.ModuleType] = serializejson_module

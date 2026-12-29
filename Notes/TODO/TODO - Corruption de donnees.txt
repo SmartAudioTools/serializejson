@@ -28,7 +28,7 @@ urgence avec les items par ordre décroissant d'urgence ».
 [A FAIRE - 27/12/2026] Références empruntées tenues pendant RECURSE (default() qui mute le conteneur) [DAT-9]
     listes 7049-7081, 7179 ; dicts 7470, 7543, 7627, 7735 ; __getstate__ 8451 ; recette 8739-8759 ; plan 8933-9098.
 
-[A FAIRE - 27/12/2026] Use-after-free coercedKey (API rapidjson directe seulement) [DAT-10]
+[EN COURS W8] Use-after-free coercedKey (API rapidjson directe seulement) [DAT-10]
     7724-7730 ; rj.dumps(..., MM_COERCE_KEYS_TO_STRINGS|MM_SORT_KEYS) -> {"2":1,"2":2,"2":3}.
     serializejson passe MM_ONLY_DICTS : non atteint par l'API publique.
 
@@ -54,3 +54,9 @@ urgence avec les items par ordre décroissant d'urgence ».
     `p.me = p` (p hachable) : dumps({p}) lève RecursionError depuis DAT-12 (rien n'est inscrit
     au mémo sous un set). Avant : un $ref vers l'intérieur du set, illisible à la relecture.
     Piste : inscrire au mémo sous un set et lever une erreur claire si un $ref vise cette cible.
+
+[A FAIRE - 29/12/2026] Encoder.append sans close() : maillons perdus à la destruction de l'encodeur [DAT-15]
+    Relevé par W8 (rang 8, API-4) : `e = Encoder(p); e.append(1); e.append(2); del e` laisse le fichier
+    réduit à « [\n\t » (les maillons dorment dans le tampon C, rien ne le vide à la destruction) ; avec
+    e.close() le fichier est juste. Piste : vider et fermer dans un finaliseur (weakref.finalize), ou
+    documenter close() obligatoire. Préexistant (constaté avant tout correctif du rang 8).

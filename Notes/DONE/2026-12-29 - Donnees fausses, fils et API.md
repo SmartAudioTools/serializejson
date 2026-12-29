@@ -150,3 +150,74 @@ alors que 75 % de son temps est dans `ReprDouble`, que le rang 7 ne touche pas
 reste dans l'écart A/A sur les quatre cas (`ab_rang7_epingle.log`) : pas de régression
 établie. L'écart non épinglé est attribué à l'ordonnancement ou au placement PGO ; à
 revérifier au rebuild suivant (piège du CLAUDE.md).
+
+## Bilan W7 (29/12, 14 h 20)
+
+Rang 6 commité en dd136be, rang 7 en b3dfc60. Laissés au TODO : DAT-11 (essai retiré après les
+défauts relevés à la relecture), DAT-8, DAT-9, FIL-4 (refonte de serialize_parameters par fil),
+et les défauts neufs DAT-13 et DAT-14. Rang 8 (API-1..7 avec la décision API-7, DAT-10) : sur
+décision de Baptiste (« Au Superviseur »), repris par le Superviseur pour un worker neuf.
+
+## Rang 8 — API python et greffons (W8, 29/12 après-midi)
+
+Demande : Baptiste, 29/12 09:18, option « Rangs 6-8 du cœur » (« DAT-4..11, FIL-*, API-*, CRA-7/8,
+SEC-9 … ; un seul worker dessus ») ; vers 14 h 20, rang 8 confié à une session neuve (W8).
+Tests neufs : `tests/test_api_python.py` (16 cas), tous ROUGES avant correctif (13 échecs relevés
+le 29/12 14 h 30 sur 3.13, DAT-10 rouge jusqu'au rebuild), verts après.
+
+- **API-1** `loads(json, iterator=True)` levait « not yet able to load_iter on NoneType » (le json
+  n'était jamais passé). Correctif : le json se décode en entier, ses éléments sont rendus un à un,
+  racine non-liste rendue seule (même forme que l'itération d'un fichier, vérifiée sur un dump de
+  `{'a': 1}` et de `5`). `obj` + `iterator=True` (load et loads) : ValueError au lieu d'être ignoré.
+  Écarté : itération maillon par maillon d'une chaîne — `_json_object_file_iterator` est un
+  `io.FileIO`, l'étendre aux octets en mémoire est une refonte sans gain RAM (la chaîne est déjà
+  entière en mémoire).
+- **API-2** `add_jsonpath=True` : `loaded._jsonpath = …` levait AttributeError sur une racine dict,
+  liste ou scalaire chargée depuis un chemin (`Decoder.load`, et voie chiffrée). Correctif :
+  `_pose_jsonpath`, qui ne pose l'attribut que si l'objet l'accepte ; le chemin reste tenu par
+  `_retiens_chemin` (existant). Fonction neuve : deux sites identiques, la garde ne double rien.
+- **API-3** `_get_recognized_classes_dict` : `instanceVide.__dict__` levait sur une classe à
+  `__slots__` seuls, `slots_from_class(class_)` sur une classe donnée par son nom (str). Correctif :
+  `getattr(…, "__dict__", ())` et `slots_from_class(classToRecClass)`.
+- **API-4** `clear()` : AttributeError `fp` sans fichier, rien n'attendait les écritures en vol, l'ancien
+  fp ouvert par un append n'était pas fermé, un file-like n'était pas rembobiné. Correctif :
+  `_attend_ecritures()` (existant) avant la troncature, fermeture de l'ancien fp s'il est ouvert sur le
+  même chemin, `seek(0)` + `truncate(0)` d'un file-like (pris à `self.file`, sinon à l'ancien fp),
+  ValueError claire sans fichier.
+  Relevé au passage, préexistant, hors rang : `append()` sans `close()` puis destruction de l'encodeur
+  perd les maillons (fichier « [\n\t ») → TODO Corruption [DAT-15].
+- **API-5** `dumps(module)` : ModuleType était inscrit sous `serializejson_function` (AttributeError
+  `__module__`) ; `serializejson_module` (morte) écrivait l'état du module, qu'aucune voie de lecture
+  ne reconstruit. Correctif (avis du Superviseur : pas de format neuf sans besoin attesté) : TypeError
+  claire « cannot serialize module 'm' », comme pickle. Écarté : écriture par nom
+  (`{"__class__": "module", "__init__": "json"}`) = format et voie de lecture neufs, à rouvrir si
+  Baptiste veut les modules.
+- **API-6** `plugins/module_name.py` : son `import module_name` importait, au chargement des greffons,
+  tout `module_name.py` du sys.path. Le fichier est GARDÉ (docs_source/index.rst:405 en fait
+  l'autofunction de `XXX_serializejson`) ; seuls son import et son import dans `plugins/__init__.py`
+  sont retirés. Test : un `module_name.py` qui lève SystemExit placé en tête de sys.path.
+- **DAT-10** (C++) voie `MM_SORT_KEYS` + `MM_COERCE_KEYS_TO_STRINGS` : `Py_CLEAR(coercedKey)` à
+  chaque tour alors que `DictItem` gardait le tampon UTF-8 de la clé → use-after-free,
+  `{2:1,3:2,4:3}` écrit `{"4":1,"4":2,"4":3}`. Correctif : les clés converties sont confiées à
+  `SjOwnedRefs` (gardien existant) jusqu'à la fin de l'écriture. Non atteint par l'API serializejson
+  (MM_ONLY_DICTS), seulement par `rapidjson.dumps` direct.
+- **PGO ×3 et suites** (testeur, 29/12 14 h 55) : .so 3.12 2 410 144 o, 3.13 2 410 112 o, 3.14
+  2 476 440 o (non instrumentés), copies `serializejson/*.so` par cp + mv ; 602 passés, 0 échec sur
+  3.12.13, 3.13.14 et 3.14.6 (`SmartPython-3.14.6_2026-07-26` existe le 29/12) ; goldens intacts. Les
+  logs n'ont pas de ligne « copying » : la preuve que les .so portent le correctif est le test
+  DAT-10, rouge avant rebuild et vert dans les trois suites. gcda passés à la corbeille (dont un 310).
+- **API-7** greffon `plugins/pickle_PyQt5_PySide2.py`, importé d'office, remplaçait le `__reduce__` de
+  QPen, QBrush, QPolygon(F), QSpinBox, QCheckBox, QLineEdit, QPlainTextEdit, QWidget dans toute
+  l'application (widgets réduits à `type(obj),()` : état perdu sans erreur ; typo `__reduce`).
+  Relevé (releve) : aucun usage hors de ses deux tests ; le json a ses propres fonctions pour ces
+  neuf classes (80 tests Qt verts sans lui). Baptiste, 29/12 15:06 : codé pour « pouvoir rebasculer
+  sur pickle plus tard » ; 15:09 : « laisse tomber le greffon pickle, on reviendra jamais dessus ».
+  RETIRÉ : greffon et `tests/test_qt_pickle_plugin.py` à la corbeille + `git rm --cached`, import
+  ôté de `plugins/__init__.py`, deux lignes ôtées de `tests/test_qt_plugins_fallback.py`. Écartés :
+  opt-in (recommandé avant la réponse de Baptiste), garder d'office. Suite 3.13 : 592 passés
+  (602 − les 10 tests du greffon). `SmartFramework/serialize/migre_dat_vers_paquet.py` cite encore
+  son nom dans une regex de migration des anciens imports : sans effet, autre dépôt.
+  Relevé au passage : QBrush écrit sans son état en json → TODO [API-10].
+- **Relecteur** (29/12 15 h 12) : un défaut, `loads(..., iterator=True, numpy_array_from_list=True)`
+  rendait la racine liste en UN tableau (fichier : élément par élément). Corrigé (ndarray 1D →
+  `tolist()`, sinon sous-tableaux) ; test paramétré loads == load sur 3 formes ; 595 passés (3.13).

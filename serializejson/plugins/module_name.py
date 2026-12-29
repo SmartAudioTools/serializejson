@@ -2,10 +2,9 @@
 
 
 ""
-try:
-    import module_name
-except ModuleNotFoundError:
-    pass
+# Gabarit de documentation (docs_source/index.rst, autofunction de
+# XXX_serializejson) : jamais importé par le paquet. Son « import module_name »
+# importait au chargement tout module_name.py trouvé sur sys.path [API-6]
 
 
 def XXX_serializejson(obj):

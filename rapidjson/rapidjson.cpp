@@ -8097,6 +8097,9 @@ dumps_internal(
             }
         } else {
             std::vector<DictItem> items;
+            // les clés converties vivent jusqu'à l'écriture : DictItem ne
+            // garde que leur tampon UTF-8, libéré avec elles [DAT-10]
+            SjOwnedRefs coercedKeys;
 
             while (PyDict_Next(object, &pos, &key, &item)) {
                 if (mappingMode & MM_COERCE_KEYS_TO_STRINGS) {
@@ -8123,7 +8126,10 @@ dumps_internal(
                     assert(!coercedKey);
                     return false;
                 }
-                Py_CLEAR(coercedKey);
+                if (coercedKey) {
+                    coercedKeys.refs.push_back(coercedKey);
+                    coercedKey = nullptr;
+                }
             }
 
             std::sort(items.begin(), items.end());

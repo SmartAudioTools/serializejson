@@ -495,7 +495,19 @@ def loads(json, *, obj=None, iterator=False, **argsDict):
     """
     if iterator:
         _refuse_iteration_chiffree(argsDict)
-        return Decoder(**argsDict)
+        _refuse_iteration_obj(obj)
+        # l'itération maillon par maillon ne sait lire qu'un fichier : le json
+        # passé ici se décode donc en entier, puis ses éléments sont rendus un
+        # à un — même forme que l'itération d'un fichier (une racine qui n'est
+        # pas une liste est rendue seule) [API-1]
+        loaded = loads(json, **argsDict)
+        if type(loaded) is list:
+            return iter(loaded)
+        if argsDict.get("numpy_array_from_list") and type(loaded).__name__ == "ndarray":
+            # racine liste convertie en tableau : rendre ses éléments comme
+            # l'itération d'un fichier (sous-tableaux, ou scalaires python)
+            return iter(loaded.tolist() if loaded.ndim == 1 else list(loaded))
+        return iter([loaded])
     etat = _etat_par_defaut()
     if not argsDict and not etat.occupe:
         decoder = etat.decoder
@@ -540,11 +552,18 @@ def load(file, *, obj=None, iterator=False, path=None, **argsDict):
 
     if iterator:
         _refuse_iteration_chiffree(argsDict)
+        _refuse_iteration_obj(obj)
         # le fichier passait à la trappe (Decoder() sans file) : l'itérateur
         # rendu n'avait rien à lire — défaut préexistant, jamais testé
         return Decoder(file, **argsDict)
     else:
         return Decoder(**argsDict).load(file=file, obj=obj, path=path)
+
+
+def _refuse_iteration_obj(obj):
+    if obj is not None:
+        raise ValueError("obj: an object is updated from a whole document,"
+                         " iterator=True is not supported")
 
 
 def _refuse_iteration_chiffree(argsDict):
@@ -614,6 +633,15 @@ def jsonpath(obj):
     if ref is not None and ref() is not obj:
         return None
     return chemin
+
+
+def _pose_jsonpath(obj, chemin):
+    # un dict, une liste ou un scalaire n'ont pas d'attributs : leur chemin
+    # reste connu par _retiens_chemin, seul _jsonpath leur est épargné [API-2]
+    try:
+        obj._jsonpath = chemin
+    except (AttributeError, TypeError):
+        pass
 
 
 def _retiens_chemin(obj, chemin):
@@ -1472,16 +1500,24 @@ class Encoder(rapidjson.Encoder):
         self._update_serialize_parameters()
         self._append_reset()
 
-        # self.file = open(self.file, "rb+")
-        if isinstance(self.file, str):
-            path = self.file
-            if os.path.exists(path):
-                self.fp = open(path, "rb+")
-                self.fp.truncate(0)
-            else:
-                self.fp = open(path, "wb+")
+        # un dump ou un append encore en vol écrirait après la troncature
+        _attend_ecritures()
+        file = self.file
+        ancien = getattr(self, "fp", None)
+        if isinstance(file, str):
+            # le fp ouvert sur ce chemin par un append précédent est le nôtre :
+            # le fermer, sinon il fuit jusqu'au ramasse-miettes [API-4]
+            if ancien is not None and getattr(ancien, "name", None) == file:
+                ancien.close()
+            self.fp = open(file, "wb+")
         else:
-            self.fp.truncate(0)
+            fp = file if file is not None else ancien
+            if fp is None:
+                raise ValueError(
+                    "clear() needs a file: pass it to Encoder(file)")
+            fp.seek(0)
+            fp.truncate(0)
+            self.fp = fp
         if close:
             self.fp.close()
             del self.fp
@@ -2671,7 +2707,7 @@ class Decoder(rapidjson.Decoder):
         loaded = self._appel(file, obj)
         if chemin_source:
             if self.add_jsonpath:
-                loaded._jsonpath = chemin_source
+                _pose_jsonpath(loaded, chemin_source)
             _retiens_chemin(loaded, chemin_source)
         return loaded
 
@@ -3847,7 +3883,7 @@ class _DecodeurChiffre:
         with open(file, "rb") as fp:
             loaded = self._appel(fp.read(), obj)
         if self.add_jsonpath:
-            loaded._jsonpath = file
+            _pose_jsonpath(loaded, file)
         _retiens_chemin(loaded, file)
         return loaded
 
@@ -4525,7 +4561,9 @@ def _get_recognized_classes_dict(classes):
             classToRecClass = class_
         serializedattributes = []
         instanceVide = classToRecClass()
-        for attribute in list(instanceVide.__dict__.keys()) + slots_from_class(class_):
+        # classe donnée par son nom, ou à __slots__ seuls (sans __dict__) [API-3]
+        for attribute in (list(getattr(instanceVide, "__dict__", ()))
+                          + slots_from_class(classToRecClass)):
             if not attribute.startswith("_"):
                 serializedattributes.append(attribute)
         serializedattributes = tuple(sorted(serializedattributes))

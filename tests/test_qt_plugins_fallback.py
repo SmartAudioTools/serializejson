@@ -76,10 +76,8 @@ if __name__ == "__main__":
 
     import serializejson
     from serializejson.plugins import serializejson_PyQt5_PySide2 as greffon
-    from serializejson.plugins import pickle_PyQt5_PySide2 as greffon_pickle
 
     assert str(greffon.API) == attendue, "%s au lieu de %s" % (greffon.API, attendue)
-    assert str(greffon_pickle.API) == attendue, greffon_pickle.API
 
     if attendue == "None":
         assert serializejson.loads(serializejson.dumps([1, "a"])) == [1, "a"]

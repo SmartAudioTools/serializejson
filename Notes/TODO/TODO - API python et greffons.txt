@@ -5,26 +5,30 @@ Source : Notes/AUDIT 2026-12-27 - Audit complet du depot.md (§ 2, § 3, § 5).
 Baptiste, 28/12/2026 12:33 : « il faudrait faire un plan et un liste de fichier TODO par thèmatique, puis un TODO
 urgence avec les items par ordre décroissant d'urgence ».
 
-[A FAIRE - 27/12/2026] loads(json, iterator=True) ignore json ; load(..., iterator=True) ignore obj [API-1]
+[EN COURS W8] loads(json, iterator=True) ignore json ; load(..., iterator=True) ignore obj [API-1]
     __init__.py:477-515 (R).
 
-[A FAIRE - 27/12/2026] add_jsonpath=True lève AttributeError dès que la racine est un dict [API-2]
+[EN COURS W8] add_jsonpath=True lève AttributeError dès que la racine est un dict [API-2]
     __init__.py:2643, 3776 (R).
 
-[A FAIRE - 27/12/2026] _get_recognized_classes_dict : classe par nom ou à __slots__ seuls -> AttributeError [API-3]
+[EN COURS W8] _get_recognized_classes_dict : classe par nom ou à __slots__ seuls -> AttributeError [API-3]
     __init__.py:4385-4412 (R).
 
-[A FAIRE - 27/12/2026] clear() sans fichier lève AttributeError fp ; n'attend pas les écritures en vol [API-4]
+[EN COURS W8] clear() sans fichier lève AttributeError fp ; n'attend pas les écritures en vol [API-4]
     __init__.py:1445-1461 (R) ; ne ferme pas l'ancien fp.
 
-[A FAIRE - 27/12/2026] dumps(module) lève AttributeError (ModuleType -> serializejson_function) [API-5]
+[EN COURS W8] dumps(module) lève AttributeError (ModuleType -> serializejson_function) [API-5]
     plugins/serializejson_builtins.py:229 ; la fonction de la l.220 est morte (R).
 
-[A FAIRE - 27/12/2026] plugins/module_name.py : gabarit oublié qui importe tout module_name.py du sys.path [API-6]
+[EN COURS W8] plugins/module_name.py : gabarit oublié qui importe tout module_name.py du sys.path [API-6]
     plugins/module_name.py:6. À retirer.
 
-[A FAIRE - 27/12/2026] pickle_PyQt5_PySide2 remplace __reduce__ de 8 classes Qt à l'import [API-7]
+[EN COURS W8] pickle_PyQt5_PySide2 remplace __reduce__ de 8 classes Qt à l'import [API-7]
     Effet sur toute l'application : à décider (intention ou accident). :84 « __reduce » au lieu de « __reduce__ ».
+    Baptiste, 29/12 15:06 (dicté) : greffon codé pour rendre picklables des objets Qt qui ne le sont pas,
+    « pour pouvoir rebasculer sur pickle plus tard » plutôt que sérialiser en json : INTENTION, pas accident.
+    Baptiste, 29/12 15:09 : « laisse tomber le greffon pickle, on reviendra jamais dessus » -> greffon
+    et ses tests retirés (W8).
 
 [A FAIRE - 27/12/2026] Code de type 'u' d'array retiré en Python 3.16 (13 DeprecationWarning) [API-8]
     tests/objects/basic_objects.py:151, tools.py:1300.
@@ -35,3 +39,9 @@ urgence avec les items par ordre décroissant d'urgence ».
     faux à tailles multiples ; remove = "brush" chaîne ; sys.argv écrit ; assert ok sous -O ; QBitmap.fromData non
     autorisé. Doublons _default_one_line/default, _cle_json/default (2028-2038). __version__ peut rester non défini
     (171-174). image_conversion dépend de sys.modules posés par le greffon Qt.
+
+[A FAIRE - 29/12/2026] Greffon json Qt : un QBrush s'écrit sans son état, couleur et style perdus [API-10]
+    Relevé par W8 (29/12, question de Baptiste sur API-7) : dumps(QBrush(QColor(4,5,6))) écrit
+    {"__class__": "QtGui.QBrush", "__init__": []}, relu en NoBrush noir ; QPen écrit son brush de
+    même. serializejson_QBrush (plugins/serializejson_PyQt5_PySide2.py:579) appelle getstate avec
+    getters=False et properties=False : rien n'est relevé. Indépendant du greffon pickle.
