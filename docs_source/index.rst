@@ -10,9 +10,12 @@ Classes API
 
     Classes API is the preferred API if you have to encode or decode several 
     objects, allowing you to reuse the same Encoder and Decoder classes instancies for this
-    objects. Function API internaly create Encoder or Decoder instances at each call. 
-    It's non-negligeable cost if lot of smal objects are serialized one by one.  
-        
+    objects. Called without Encoder/Decoder options (or with ``encryption_key`` only),
+    ``dumps``, ``dumpb`` and ``loads`` (``obj=`` included) reuse one default instance per
+    thread; any other option, and every call of ``dump``, ``load`` and ``append``, creates
+    a new Encoder or Decoder, a non-negligible cost if lots of small objects are
+    serialized one by one.
+
     
     Moreover this API allow to get all encoded classes with Encoder.get_dumped_classes() 
     in order to pass them later to Decoder(authorized_classes = ... )
@@ -32,13 +35,14 @@ Decoder
 Functions API
 =============
     Functions API are just convenient way to create Encoder or Decoder and call methods in a single instruction. 
-    If you have to encode or decode several objects reuse instances of Encoder and Decoder instead of functions to avoid creation of Encoder or Decoder at each function call.
+    If you have to encode or decode several objects with options, reuse instances of Encoder and Decoder instead of functions to avoid the creation of an Encoder or Decoder at each function call (see above for the calls that reuse a default instance).
     The functions arguments are the same as for Encoder and Decoder constructor. See documentation of Encoder and Decoder for more precisions.
 
 Encode
 -------
     .. autofunction:: serializejson.dump
     .. autofunction:: serializejson.dumps
+    .. autofunction:: serializejson.dumpb
     .. autofunction:: serializejson.append
 
 Decode
@@ -576,35 +580,3 @@ Object Update
 Versions
 ========
 .. include:: ../CHANGELOG.rst
-
-
-Future Versions (TODO)
-======================
-    * Add support for:
-        - dict with __class__ key (detecte and raise exception or construct speciale object for reconstruction)
-        - panda.dataframe
-        - singletons (__reduce__ returning a string) 
-        - Metaclasses
-        
-    * Add test for:
-        - every Encoder and Decoder parameters combinaisons.
-        - object update
-        - PySide2
-
-    * Optimization:
-        - list of numbers: speed up _onlyOneDimNumbers function with Cython ?
-        - json iterator:
-            - speed up _json_object_file_iterator function with Cython ?
-            - improve rapidjson for something like raw_decode of the standard json library ?
-
-    * Improvements :
-        - allow alternatives compressors for images ?
-
-    * Done in 2026-08 (see repository) :
-        - circular references and duplicates for lists and dictionaries
-          (Encoder.default_dict/default_list hooks in bundled rapidjson) + tests
-        - bytes/numpy encoded to base64 directly in the output buffer
-          (rapidjson.RawBytesToBase64), without intermediate base64 string
-        - duplicates memo keeps strong references (like pickle's memo),
-          so a reused id can no longer be mistaken for a duplicate
-        

@@ -21,8 +21,15 @@ project = "serializejson"
 copyright = "2020, Baptiste de La Gorce"
 author = "Baptiste de La Gorce"
 
-# The full version, including alpha/beta/rc tags
-release = "0.0.4"
+# The full version, including alpha/beta/rc tags: the first "Version X" line of
+# CHANGELOG.rst, as setup.py reads it (one place to bump, no drift)
+import os
+
+with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "CHANGELOG.rst"),
+          encoding="utf_8") as _changelog:
+    release = next(line[len("Version "):].strip() for line in _changelog
+                   if line.startswith("Version "))
+version = release
 
 
 # -- General configuration ---------------------------------------------------
