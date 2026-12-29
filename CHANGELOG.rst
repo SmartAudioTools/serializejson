@@ -1,3 +1,25 @@
+Unreleased
+----------
+
+* encryption: ``serializejson._encryption.work_factor(password, logn)`` sets,
+  for one password and in this process, the scrypt cost written by the next
+  encryptions (``2**logn``, memory ``128 * 8 * 2**logn`` bytes: 16 MiB at 14)
+  instead of 18 (256 MiB, as the age tool); reading still accepts any cost from
+  1 to 22, taken from the file header, so files written at 18 still open
+* encryption: ``serializejson._encryption.salt(data)`` reads the scrypt salt of
+  an age file without its password, and ``prime(password, salt)`` makes the
+  next encryptions with ``password`` write that salt instead of a random one
+  (for passwords derived from the salt, e.g. a master secret through HMAC);
+  these two helpers already existed in 0.4.0 but were not documented
+* fix: a document read at another scrypt cost than the one written keeps its
+  salt when it is written again, so a password derived from that salt still
+  opens the rewritten file
+* fix: with ``encryption_key``, an error while reading the decrypted document
+  is raised as is, instead of being reported as "this document is encrypted:
+  pass its password as encryption_key"
+* note: ``work_factor`` and ``serializejson.jsonpath`` (json path of a loaded
+  object) are reachable but not listed in ``__all__``
+
 Version 0.4.0
 -------------
 :Date: 2026-10-02
@@ -22,7 +44,7 @@ Version 0.4.0
   comment line instead — one single file to move, but no other parser reads it
   any more; ``index=None`` writes none); files whose containers all stay under
   ``index_threshold`` keep no index at all
-* Python 3.11 to 3.14 support (default ``object.__getstate__`` handled), numpy 2 support
+* Python 3.10 to 3.14 support (default ``object.__getstate__`` handled), numpy 2 support
 * circular references and duplicates now handled for lists and dicts too (``$ref``),
   including physically shared ``__dict__`` (restored at load, beyond pickle)
 * big speedups: per-class fast paths fully in C++ (encode and decode),
