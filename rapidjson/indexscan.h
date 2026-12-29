@@ -49,6 +49,20 @@ struct SjSegment {
     Py_ssize_t index;
 };
 
+// Clé de dict ajoutée à un chemin entre « [' » et « '] » (DAT-5) : le lecteur
+// (tools.from_name) ferme le segment sur « '] » et lit « \ » comme échappement,
+// donc « \ » s'écrit « \\ » et une apostrophe suivie de « ] » s'écrit « \' ».
+// Toute autre apostrophe reste brute : sortie inchangée pour les clés usuelles.
+inline void sj_chemin_cle(const char* s, size_t len, std::string& out)
+{
+    for (size_t i = 0; i < len; i++) {
+        const char c = s[i];
+        if (c == '\\' || (c == '\'' && i + 1 < len && s[i + 1] == ']'))
+            out += '\\';
+        out += c;
+    }
+}
+
 // `chemin` ajouté à `out` échappé pour une chaîne json : une clé de dict peut
 // contenir guillemets, antislashs ou contrôles — insérée brute, elle rendait
 // le document invalide (constaté sur {'a"b': ...} partagé)
@@ -183,7 +197,9 @@ inline const std::string& sj_index_chemin(std::vector<SjNiveau>& pile, int k)
             sj_index_desechappe(niv.cle, niv.cleLen, compose);
         } else {
             compose += "['";
-            sj_index_desechappe(niv.cle, niv.cleLen, compose);
+            std::string cle;
+            sj_index_desechappe(niv.cle, niv.cleLen, cle);
+            sj_chemin_cle(cle.data(), cle.size(), compose);
             compose += "']";
         }
     }
@@ -458,7 +474,7 @@ private:
                 break;
             default:
                 niv.chemin += "['";
-                niv.chemin.append(segment.str, segment.len);
+                sj_chemin_cle(segment.str, segment.len, niv.chemin);
                 niv.chemin += "']";
                 break;
             }

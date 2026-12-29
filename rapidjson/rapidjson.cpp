@@ -825,6 +825,10 @@ struct PathTracker {
     // de conteneur temporaire réutilisé ne passe pas pour un doublon
     PtrMemo memo;
     bool memoContainers = false;
+    // > 0 sous les éléments d'un set/frozenset (DAT-12) : rien n'y devient
+    // cible de $ref, car un set ne s'indexe pas à la relecture ; les $ref
+    // SORTANTS (vers un objet déjà écrit ailleurs) restent permis
+    int sousEnsemble = 0;
     // Racine des chemins $ref, VIDE pour « root ». Un maillon d'`append` n'est
     // pas un document : il est écrit à sa place dans une liste, et un doublon
     // interne doit donc se désigner « root[3]['x'] » et non « root['x'] » —
@@ -1084,7 +1088,7 @@ path_tracker_string(PathTracker* tracker, long node_index)
             break;
         case PathSegment::KEY:
             out += "['";
-            out += node.key;
+            sj_chemin_cle(node.key.data(), node.key.size(), out);
             out += "']";
             break;
         case PathSegment::ATTR:
@@ -1675,12 +1679,33 @@ sj_resolve_ref_path(const char* path, Py_ssize_t length, PyObject* root)
             // la clé peut contenir des apostrophes (b'k', 'true'...) : le
             // segment ne se ferme que sur la séquence « '] » — même règle
             // que from_name
+            // « \ » échappe le caractère suivant (DAT-5, sj_chemin_cle) : une
+            // clé contenant « '] » ou « \ » s'écrit échappée
             const char* q = start;
+            bool echappe = false;
             while (q < end
-                   && !(*q == '\'' && q + 1 < end && q[1] == ']'))
+                   && !(*q == '\'' && q + 1 < end && q[1] == ']')) {
+                if (*q == '\\' && q + 1 < end
+                    && (q[1] == '\\' || q[1] == '\'')) {
+                    echappe = true;
+                    q++;
+                }
                 q++;
+            }
             if (q + 1 >= end || q[1] != ']')
                 break;
+            std::string desechappee;
+            const char* fin_cle = q;
+            if (echappe) {
+                for (const char* r = start; r < q; r++) {
+                    if (*r == '\\' && r + 1 < q
+                        && (r[1] == '\\' || r[1] == '\''))
+                        r++;
+                    desechappee += *r;
+                }
+                start = desechappee.data();
+                q = start + desechappee.size();
+            }
             // dict : la clé du chemin peut être le texte ENCODÉ d'une clé
             // non-str ('2' pour la clé int 2, b'k'...) — décodage d'abord
             // (une clé int 2 et une clé str '2' coexistantes s'écrivent
@@ -1705,7 +1730,7 @@ sj_resolve_ref_path(const char* path, Py_ssize_t length, PyObject* root)
                     PyErr_Clear();
                 Py_DECREF(key);
             }
-            p = q + 2;
+            p = fin_cle + 2;
         } else if (*p == '[') {
             const char* start = ++p;
             Py_ssize_t index = 0;
@@ -6564,6 +6589,46 @@ write_buffer_value(WriterT* writer, char code, const char* ptr, unsigned numberM
 }
 
 
+// Ramène le code d'un format de buffer au code NATIF de même catégorie et de
+// taille itemsize (entier signé, non signé, flottant, booléen) : write_buffer_value
+// lit par le type C natif du code. Faux si la catégorie ou la taille n'existe pas.
+static bool
+sj_code_buffer_par_taille(char* code, size_t itemsize)
+{
+    switch (*code) {
+    case 'b': case 'h': case 'i': case 'l': case 'q':
+        switch (itemsize) {
+        case 1: *code = 'b'; return true;
+        case 2: *code = 'h'; return true;
+        case 4: *code = 'i'; return true;
+        case 8: *code = 'q'; return true;
+        }
+        return false;
+    case 'B': case 'H': case 'I': case 'L': case 'Q':
+        switch (itemsize) {
+        case 1: *code = 'B'; return true;
+        case 2: *code = 'H'; return true;
+        case 4: *code = 'I'; return true;
+        case 8: *code = 'Q'; return true;
+        }
+        return false;
+    case 'f': case 'd':
+        if (itemsize == sizeof(float)) { *code = 'f'; return true; }
+        if (itemsize == sizeof(double)) { *code = 'd'; return true; }
+        return false;
+    case '?':
+        return itemsize == 1;
+    }
+    return false;
+}
+
+
+template<typename WriterT>
+static bool
+write_buffer_rows_natif(WriterT* writer, Py_buffer* pview, const char* data,
+                        char code, size_t itemsize, unsigned numberMode);
+
+
 // Écrit un buffer numérique 1D/2D en lignes lisibles : lignes compactes
 // [v,v,...], tableau extérieur indenté pour la 2D.
 template<typename WriterT>
@@ -6575,13 +6640,64 @@ write_buffer_rows(WriterT* writer, PyObject* arrayObj, unsigned numberMode)
                            PyBUF_C_CONTIGUOUS | PyBUF_FORMAT) != 0)
         return false;
     const char* format = view.format ? view.format : "B";
+    // ordre des octets (DAT-4) : numpy donne '>q' pour un '>i8' ; lire ces
+    // octets en natif écrivait 16777216 pour 1. Préfixe non natif →
+    // permutation de chaque élément ; préfixe « standard » (=<>!) → le code
+    // a sa taille standard, pas la native ('l' = 4 octets) : on retient la
+    // CATÉGORIE du code et on prend la taille de view.itemsize.
+    bool swap = false;
     if (*format == '@' || *format == '=' || *format == '<' || *format == '>'
-        || *format == '!')
+        || *format == '!') {
+#if PY_BIG_ENDIAN
+        swap = (*format == '<');
+#else
+        swap = (*format == '>' || *format == '!');
+#endif
         format++;
+    }
     char code = *format;
     bool ok = true;
     size_t itemsize = (size_t) view.itemsize;
-    const char* data = (const char*) view.buf;
+    if (!sj_code_buffer_par_taille(&code, itemsize)) {
+        PyErr_Format(PyExc_TypeError,
+                     "ArrayRows: unsupported buffer format '%s'",
+                     view.format ? view.format : "B");
+        PyBuffer_Release(&view);
+        return false;
+    }
+    if (swap && itemsize > 1) {
+        // copie permutée : un tampon neuf natif, puis la voie commune
+        char* copie = (char*) PyMem_Malloc(view.len ? (size_t) view.len : 1);
+        if (copie == NULL) {
+            PyBuffer_Release(&view);
+            PyErr_NoMemory();
+            return false;
+        }
+        const char* src = (const char*) view.buf;
+        size_t n = (size_t) view.len / itemsize;
+        for (size_t i = 0; i < n; i++)
+            for (size_t k = 0; k < itemsize; k++)
+                copie[i * itemsize + k] = src[i * itemsize + itemsize - 1 - k];
+        ok = write_buffer_rows_natif(writer, &view, copie, code, itemsize,
+                                     numberMode);
+        PyMem_Free(copie);
+    } else {
+        ok = write_buffer_rows_natif(writer, &view, (const char*) view.buf,
+                                     code, itemsize, numberMode);
+    }
+    PyBuffer_Release(&view);
+    return ok;
+}
+
+
+// corps de write_buffer_rows sur un tampon déjà en ordre natif
+template<typename WriterT>
+static bool
+write_buffer_rows_natif(WriterT* writer, Py_buffer* pview, const char* data,
+                        char code, size_t itemsize, unsigned numberMode)
+{
+    Py_buffer& view = *pview;
+    bool ok = true;
     if (view.ndim == 1) {
         bool pushed = !writer->InCompact();
         if (pushed)
@@ -6618,7 +6734,6 @@ write_buffer_rows(WriterT* writer, PyObject* arrayObj, unsigned numberMode)
         PyErr_SetString(PyExc_TypeError, "ArrayRows: only 1D and 2D buffers");
         ok = false;
     }
-    PyBuffer_Release(&view);
     return ok;
 }
 
@@ -6794,7 +6909,16 @@ dumps_internal(
 // été écrit, émet {"$ref": "chemin"} et sort de la branche ; sinon l'insère
 // dans le mémo (référence forte relâchée en fin d'encodage) et continue.
 #define CONTAINER_MEMO_OR_REF()                                         \
-    if (pathTracker && pathTracker->memoContainers) {                   \
+    if (pathTracker && pathTracker->memoContainers                      \
+        && pathTracker->sousEnsemble) {                                 \
+        auto memo_it_ = pathTracker->memo.find(object);                 \
+        if (memo_it_ != pathTracker->memo.end()) {                      \
+            const std::string& ref_ =                                   \
+                sj_ref_json(pathTracker, memo_it_->second);             \
+            writer->RawValue(ref_.data(), ref_.size());                 \
+            return true;                                                \
+        }                                                               \
+    } else if (pathTracker && pathTracker->memoContainers) {            \
         bool memo_found;                                                \
         PtrMemo::Slot* memo_slot =                                      \
             pathTracker->memo.find_or_reserve(object, &memo_found);     \
@@ -7601,6 +7725,11 @@ dumps_internal(
             pathTracker->singleLineInit && !writer->InCompact();
         if (simple_compact)
             writer->PushCompact();
+        // segments « .__init__[i] » (DAT-6) : sans eux, une liste portée par
+        // un slice prenait le chemin du slice lui-même et un $ref vers elle
+        // désignait le slice (même règle que le tuple, ci-dessus)
+        pathTracker->segments.push_back({PathSegment::ATTR, "__init__", 8, 0});
+        pathTracker->registered.push_back(-1);
         writer->StartArray();
         if (PyComplex_CheckExact(object)) {
             Py_complex cv = PyComplex_AsCComplex(object);
@@ -7611,7 +7740,9 @@ dumps_internal(
                     simple_ok = false;
                     break;
                 }
+                PATH_PUSH_INDEX(pi)
                 simple_ok = RECURSE(tmp);
+                PATH_POP()
                 Py_DECREF(tmp);
             }
         } else if (Py_TYPE(object) == &PyRange_Type) {
@@ -7623,16 +7754,22 @@ dumps_internal(
                     simple_ok = false;
                     break;
                 }
+                PATH_PUSH_INDEX(pi)
                 simple_ok = RECURSE(tmp);
+                PATH_POP()
                 Py_DECREF(tmp);
             }
         } else {
             PySliceObject* sl = (PySliceObject*) object;
             PyObject* parts[3] = {sl->start, sl->stop, sl->step};
-            for (int pi = 0; pi < 3 && simple_ok; pi++)
+            for (int pi = 0; pi < 3 && simple_ok; pi++) {
+                PATH_PUSH_INDEX(pi)
                 simple_ok = RECURSE(parts[pi]);
+                PATH_POP()
+            }
         }
         writer->EndArray();
+        PATH_POP()
         if (simple_compact)
             writer->PopCompact();
         writer->EndObject();
@@ -8469,7 +8606,9 @@ dumps_internal(
                     if (sj_write_scalar_inline(writer, item))
                         continue;
                     PATH_PUSH_INDEX(si)
+                    pathTracker->sousEnsemble++;
                     set_ok = RECURSE(item);
+                    pathTracker->sousEnsemble--;
                     PATH_POP()
                 }
                 if (set_ok)
@@ -8609,7 +8748,8 @@ dumps_internal(
                             bool is_real_dict = (real_dict == state_obj);
                             Py_XDECREF(real_dict);
                             bool state_done = false;
-                            if (is_real_dict && pathTracker->memoContainers) {
+                            if (is_real_dict && pathTracker->memoContainers
+                                && !pathTracker->sousEnsemble) {
                                 auto dict_it =
                                     pathTracker->memo.find(state_obj);
                                 if (dict_it != pathTracker->memo.end()) {
@@ -8893,7 +9033,8 @@ dumps_internal(
                             bool is_real_dict = (real_dict == state_obj);
                             Py_XDECREF(real_dict);
                             bool state_done = false;
-                            if (is_real_dict && pathTracker->memoContainers) {
+                            if (is_real_dict && pathTracker->memoContainers
+                                && !pathTracker->sousEnsemble) {
                                 auto dict_it =
                                     pathTracker->memo.find(state_obj);
                                 if (dict_it != pathTracker->memo.end()) {
@@ -9092,8 +9233,10 @@ dumps_internal(
                         slotsNames = nullptr;
                 }
 
-                // doublon ou cycle -> $ref
-                auto memo_it = pathTracker->memo.find(object);
+                // doublon ou cycle -> $ref ; jamais dans le texte d'une clé
+                // (memoContainers coupé par sj_cle_native, DAT-7)
+                auto memo_it = pathTracker->memoContainers
+                    ? pathTracker->memo.find(object) : pathTracker->memo.end();
                 if (memo_it != pathTracker->memo.end()) {
                     const std::string& ref_ =
                         sj_ref_json(pathTracker, memo_it->second);
@@ -9225,8 +9368,11 @@ dumps_internal(
 
                     // mémo de l'objet lui-même (avant les valeurs : cycles)
                     long object_node = path_tracker_materialize(pathTracker);
-                    pathTracker->memo.emplace(object, object_node);
-                    Py_INCREF(object);
+                    if (pathTracker->memoContainers
+                        && !pathTracker->sousEnsemble) {
+                        pathTracker->memo.emplace(object, object_node);
+                        Py_INCREF(object);
+                    }
 
                     writer->StartObject();
                     writer->Key("__class__", 9);
@@ -9250,6 +9396,7 @@ dumps_internal(
                         // rend le vrai __dict__ adressable pour la suite s'il
                         // est écrit à l'identique (rien filtré, déjà trié)
                         if (object_dict != nullptr && pathTracker->memoContainers
+                            && !pathTracker->sousEnsemble
                             && all_kept && already_sorted) {
                             PathNode node;
                             node.parent = (int) object_node;
@@ -9560,7 +9707,8 @@ encoder_memo_state_dict(PyObject* self, PyObject* arg)
 {
     EncoderObject* e = (EncoderObject*) self;
     PathTracker* tracker = e->activePathTracker;
-    if (tracker == nullptr || !tracker->memoContainers)
+    if (tracker == nullptr || !tracker->memoContainers
+        || tracker->sousEnsemble)
         Py_RETURN_NONE;
     if (tracker->memo.find(arg) != tracker->memo.end())
         Py_RETURN_NONE;

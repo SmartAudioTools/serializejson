@@ -2266,7 +2266,7 @@ class Encoder(rapidjson.Encoder):
                                 if is_attribut:
                                     pathElements.append((elt, False))
                                 else:
-                                    pathElements.append((elt + [f"['{key}']"], False))
+                                    pathElements.append((elt + [f"['{_chemin_cle(key)}']"], False))
 
                             break
                 elif (
@@ -3916,6 +3916,9 @@ def bool_or_dict(value):
 # l'essentiel du x66 mesuré sur les dicts à clés spéciales), et chemins
 # directs pour les clés scalaires, qui évitent le parseur complet
 _decodeur_de_cles = threading.local()
+
+
+_chemin_cle = indexation.chemin_cle
 
 
 def _decode_cle(key, decodeur=None):

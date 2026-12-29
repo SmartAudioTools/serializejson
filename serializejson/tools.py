@@ -1421,8 +1421,12 @@ def from_name(path, accept_dict_as_object=False, materialize=None, **variables):
                         if element_chars:
                             index = int("".join(element_chars))
                             if type(current) is _ArgumentsVivants:
-                                # index après __init__ : simple obj[index]
+                                # index après __init__ : simple obj[index],
+                                # sauf les natifs écrits en arguments (DAT-6)
                                 current = current.obj
+                                arguments = _arguments_natifs(current)
+                                if arguments is not None:
+                                    current = arguments
                             current = current[index]
                             is_first = False
                         element_chars = []
@@ -1430,10 +1434,13 @@ def from_name(path, accept_dict_as_object=False, materialize=None, **variables):
                         raise Exception("%s is not a valid path in json")
                 elif in_simple_quotes:
                     if backslash_escape:
-                        # we must have just seen a backslash; reset that flag and continue
+                        # caractère échappé (« \\ », « \' ») : gardé tel quel
+                        # (DAT-5 ; il était perdu, une clé à antislash cassait)
                         backslash_escape = False
-                    elif ch == "\\":  # \
-                        # we are in a quote and we see a backslash; escape next char:
+                        element_chars.append(ch)
+                    elif ch == "\\" and path[i + 1 : i + 2] in ("\\", "'"):
+                        # « \ » n'échappe que « \ » et « ' » (DAT-5) : un ancien
+                        # json à clé contenant un antislash brut se relit tel quel
                         backslash_escape = True
                     elif ch == "'" and path[i + 1 : i + 2] == "]":
                         # la clé peut contenir des apostrophes (b'k',
@@ -1443,8 +1450,10 @@ def from_name(path, accept_dict_as_object=False, materialize=None, **variables):
                         element_chars.append(ch)
                 elif in_double_quotes:
                     if backslash_escape:
-                        # we must have just seen a backslash; reset that flag and continue
+                        # caractère échappé (« \\ », « \' ») : gardé tel quel
+                        # (DAT-5 ; il était perdu, une clé à antislash cassait)
                         backslash_escape = False
+                        element_chars.append(ch)
                     elif ch == "\\":  # \
                         # we are in a quote and we see a backslash; escape next char:
                         backslash_escape = True
@@ -1593,6 +1602,18 @@ def _variable(nom, variables):
         return variables[nom]
     except KeyError:
         raise ValueError(f"unknown name {nom!r} in path") from None
+
+
+def _arguments_natifs(obj):
+    # arguments `__init__` qu'écrit l'encodeur pour slice, range et complex
+    # (rapidjson.cpp, branche « complex / range / slice ») : un $ref vers
+    # « root[0].__init__[1] » les désigne
+    type_ = type(obj)
+    if type_ is slice or type_ is range:
+        return (obj.start, obj.stop, obj.step)
+    if type_ is complex:
+        return (obj.real, obj.imag)
+    return None
 
 
 class _ArgumentsVivants:

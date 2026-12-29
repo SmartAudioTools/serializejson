@@ -66,7 +66,17 @@ _JETONS = re.compile(rb'"(?:[^"\\]|\\.)*"|[][{}:,]')
 _REF = re.compile(rb'\{"\$ref": "((?:[^"\\]|\\.)*)"\}')
 
 # segments de la grammaire des chemins, dans l'ordre où ils s'écrivent
-_SEGMENT = re.compile(r"\['(?:(?!'\]).)*'\]|\[\d+\]|\.[^.\[]+")
+_SEGMENT = re.compile(r"\['(?:\\[\\']|(?!'\]).)*'\]|\[\d+\]|\.[^.\[]+")
+
+
+def chemin_cle(key):
+    # texte d'une clé dans un segment ['...'] : « \ » et « '] » échappés par
+    # un antislash, seule ambiguïté de la grammaire (DAT-5) ; même règle que
+    # sj_chemin_cle (indexscan.h) et le lecteur de chemins de rapidjson.cpp
+    key = str(key)
+    if "\\" in key or "']" in key:
+        key = key.replace("\\", "\\\\").replace("']", "\\']")
+    return key
 
 # marqueur des références qui pointent HORS de la tranche chargée : le chemin
 # ne commence plus par "root", donc ni le résolveur C ni from_name n'y
@@ -110,7 +120,7 @@ class _Conteneur:
             return "%s[%d]" % (self.chemin, self.n)
         if self.attrs:
             return "%s.%s" % (self.chemin, self.cle)
-        return "%s['%s']" % (self.chemin, self.cle)
+        return "%s['%s']" % (self.chemin, chemin_cle(self.cle))
 
 
 def balaye(donnees, seuil=SEUIL_DEFAUT, fin=None):
