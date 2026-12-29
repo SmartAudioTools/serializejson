@@ -10,7 +10,7 @@ urgence avec les items par ordre décroissant d'urgence ».
     __init__.py:1-60 ; encryption_key absent de la docstring du Decoder ; « s » au lieu de « json » (2679) ;
     bloc mort 999-1013.
 
-[A FAIRE - 27/12/2026] Consolider CLAUDE.md (900+ lignes de récits datés, passages périmés) [DOC-5]
+[FAIT - 29/12/2026, W6 → Notes/DONE/2026-12-29 - CLAUDE.md consolide.md] [A FAIRE - 27/12/2026] Consolider CLAUDE.md (900+ lignes de récits datés, passages périmés) [DOC-5]
     Plan en cinq parties proposé dans l'AUDIT § 8 : démarrage, invariants par sous-système, pièges par thème,
     liste « ouvert », récits déplacés dans Notes/. Périmés : SjAncre/_adopted, load_application, libcrypto/dlopen,
     façades sodium, « RIEN n'est commité », import SmartFramework, 3.10 « à reconsolider ».
