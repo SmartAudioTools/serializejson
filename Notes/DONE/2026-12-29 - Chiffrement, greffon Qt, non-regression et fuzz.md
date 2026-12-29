@@ -133,3 +133,12 @@ suite possible.
   (`test_dict_qui_change_de_taille_pendant_l_ecriture`). Signalé au Superviseur, non corrigé ici (C++ hors brief).
 - Goldens `tests/serialized` inchangés après chaque run.
 - Après relecture : les quatre fichiers de test touchés (bloquants, qt, chiffrement, test_encryption) : 86 verts ×3 (3.12.13, 3.13.14, 3.14.6).
+
+## Suivi de 1445b56 : tests Qt en sous-processus (défaut relevé par le Superviseur, constaté par W9)
+`tests/test_non_regression_qt.py` créait un QApplication DANS le processus pytest (fixture `application`) : sans
+affichage (bac, CI) le processus entier avortait (« Fatal Python error: Aborted »), suite et `build_pgo.sh` stoppés ;
+mes runs posaient `QT_QPA_PLATFORM=offscreen` à la main, ce qui masquait le défaut. Aligné sur le motif existant
+(`test_pyside6_application.py`) : chaque cas (`cas_*`) tourne dans un sous-processus `QT_QPA_PLATFORM=offscreen`,
+skip si PySide6/qtpy6 absent ; un seul test paramétré `test_greffon_qt[cas]`, 6 cas. Preuve, variable retirée
+(`env -u QT_QPA_PLATFORM`, 3.13) : 6 verts ; greffon + image_conversion de 1445b56~1 : 6 rouges.
+Suite complète ×3 (`testeur`, `env -u QT_QPA_PLATFORM`, test_liste_videe_pendant_l_ecriture désélectionné, segfault 3.14 confié à W9) : 643 verts ×3 (3.12.13, 3.13.14, 3.14.6), aucun « Fatal Python error », goldens inchangés.
