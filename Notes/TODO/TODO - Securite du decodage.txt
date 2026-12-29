@@ -6,7 +6,7 @@ Baptiste, 28/12/2026 12:33 : « il faudrait faire un plan et un liste de fichier
 urgence avec les items par ordre décroissant d'urgence ».
 Ce chantier change des comportements : décision de Baptiste attendue avant de coder (« API intouchable »).
 
-[A FAIRE - 27/12/2026] Index sidecar cru sans contrôle (resize jusqu'à ~2 Gio, entrées non validées) [SEC-9]
+[FAIT W7 - 29/12/2026] Index sidecar cru sans contrôle (resize jusqu'à ~2 Gio, entrées non validées) [SEC-9]
     indexscan.h:660, indexation.py:390-394 ; écriture du sidecar non atomique.
 
 [A FAIRE - 27/12/2026] age : LOGN_MAX = 22 impose ~4 Gio de scrypt ; _logn_par_cle non borné [SEC-10]

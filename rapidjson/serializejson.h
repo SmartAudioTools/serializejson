@@ -560,8 +560,14 @@ sj_b64_decode_maybe_parallel(const unsigned char* in, size_t groups,
         }
     };
     std::vector<std::thread> pool;
-    for (size_t t = 1; t < nthreads; t++)
-        pool.emplace_back(work);
+    for (size_t t = 1; t < nthreads; t++) {
+        // FIL-2 : fil refusé = moins de fils (le compteur partage le travail)
+        try {
+            pool.emplace_back(work);
+        } catch (const std::exception&) {
+            break;
+        }
+    }
     work();
     for (std::thread& t : pool)
         t.join();
@@ -740,8 +746,14 @@ sj_b64_encode_maybe_parallel(const unsigned char* src, size_t length, char* dst)
         nthreads = (int) count;
     std::atomic<size_t> next(0);
     std::vector<std::thread> threads;
-    for (int t = 1; t < nthreads; t++)
-        threads.emplace_back(sj_b64_worker, &jobs, &next);
+    for (int t = 1; t < nthreads; t++) {
+        // FIL-2 : fil refusé = moins de fils (le compteur partage le travail)
+        try {
+            threads.emplace_back(sj_b64_worker, &jobs, &next);
+        } catch (const std::exception&) {
+            break;
+        }
+    }
     sj_b64_worker(&jobs, &next);
     for (std::thread& worker : threads)
         worker.join();

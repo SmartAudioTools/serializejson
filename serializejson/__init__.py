@@ -607,7 +607,32 @@ def wait_writes():
 
 def jsonpath(obj):
     """return the json path of loaded object"""
-    return id_to_path.get(id(obj), None)
+    entree = id_to_path.get(id(obj))
+    if entree is None:
+        return None
+    chemin, ref = entree
+    if ref is not None and ref() is not obj:
+        return None
+    return chemin
+
+
+def _retiens_chemin(obj, chemin):
+    # FIL-7 : par référence FAIBLE quand l'objet l'accepte — l'entrée part à
+    # sa mort (le dict ne croît plus sans borne) et un objet neuf qui reprend
+    # son id n'hérite plus de son chemin ; un objet sans weakref (dict, list)
+    # garde l'entrée par id, comme avant
+    cle = id(obj)
+
+    def oublie(ref, cle=cle):
+        entree = id_to_path.get(cle)
+        if entree is not None and entree[1] is ref:
+            del id_to_path[cle]
+
+    try:
+        ref = weakref.ref(obj, oublie)
+    except TypeError:
+        ref = None
+    id_to_path[cle] = (chemin, ref)
 
 
 # recette C dédiée des collections (voir class_plan) : classe EXACTE -> genre
@@ -2647,7 +2672,7 @@ class Decoder(rapidjson.Decoder):
         if chemin_source:
             if self.add_jsonpath:
                 loaded._jsonpath = chemin_source
-            id_to_path[id(loaded)] = chemin_source
+            _retiens_chemin(loaded, chemin_source)
         return loaded
 
     def _fabrique_decodeur(self):
@@ -3759,17 +3784,32 @@ def _differe_chiffre(args, file):
 
 
 def _attend_chiffres():
+    # attendre PUIS retirer (FIL-6) : un fil qui retirait d'abord laissait un
+    # second fil repartir sans attendre l'écriture encore en vol ; l'erreur
+    # revient au seul fil qui retire l'élément
     erreur = None
-    while True:
+    for element in list(_chiffres_en_vol):
+        e = element[1].exception()
         try:
-            _, futur = _chiffres_en_vol.popleft()
-        except IndexError:
-            break
-        e = futur.exception()
+            _chiffres_en_vol.remove(element)
+        except ValueError:
+            continue
         if e is not None and erreur is None:
             erreur = e
     if erreur is not None:
         raise erreur
+
+
+def _chiffres_apres_fork():
+    # FIL-1 : l'enfant n'hérite pas du fil de chiffrement ; il n'attend pas
+    # les écritures chiffrées en vol du parent, qui les pose lui-même
+    global _executeur_chiffre
+    _executeur_chiffre = None
+    _chiffres_en_vol.clear()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_chiffres_apres_fork)
 
 
 def _attend_ecritures():
@@ -3808,7 +3848,7 @@ class _DecodeurChiffre:
             loaded = self._appel(fp.read(), obj)
         if self.add_jsonpath:
             loaded._jsonpath = file
-        id_to_path[id(loaded)] = file
+        _retiens_chemin(loaded, file)
         return loaded
 
     def __iter__(self):

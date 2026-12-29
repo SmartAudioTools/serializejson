@@ -763,8 +763,10 @@ sj_render_chunks_parallel(const T* vals, size_t total,
         }
     };
     std::vector<std::thread> pool;
-    for (size_t t = 1; t < nthreads; t++)
-        pool.emplace_back(work);
+    for (size_t t = 1; t < nthreads; t++) {
+        try { pool.emplace_back(work); }   // FIL-2 : spawn raté -> fait ici
+        catch (...) { break; }
+    }
     work();
     for (std::thread& t : pool)
         t.join();
@@ -2599,8 +2601,10 @@ struct PyHandler {
             } else {
                 Py_BEGIN_ALLOW_THREADS
                 std::vector<std::thread> pool;
-                for (size_t t = 1; t < nthreads; t++)
-                    pool.emplace_back(work);
+                for (size_t t = 1; t < nthreads; t++) {
+                    try { pool.emplace_back(work); }   // FIL-2
+                    catch (...) { break; }
+                }
                 work();
                 for (std::thread& t : pool)
                     t.join();
@@ -5740,8 +5744,39 @@ decoder_dealloc(PyObject* self)
 }
 
 
+// FIL-2 : toute fonction exposée à python passe par ces gardes — une
+// exception C++ (bad_alloc d'un std::string/vector, system_error d'un
+// std::thread) qui franchissait la frontière appelait std::terminate
+static PyObject* sj_exception_cpp(const std::exception* e);
+
+template <PyObject* (*F)(PyObject*, PyObject*)>
+static PyObject*
+sj_garde(PyObject* a, PyObject* b)
+{
+    try {
+        return F(a, b);
+    } catch (const std::bad_alloc&) {
+        return sj_exception_cpp(nullptr);
+    } catch (const std::exception& ex) {
+        return sj_exception_cpp(&ex);
+    }
+}
+
+template <PyObject* (*F)(PyObject*, PyObject*, PyObject*)>
+static PyObject*
+sj_garde_kw(PyObject* a, PyObject* b, PyObject* c)
+{
+    try {
+        return F(a, b, c);
+    } catch (const std::bad_alloc&) {
+        return sj_exception_cpp(nullptr);
+    } catch (const std::exception& ex) {
+        return sj_exception_cpp(&ex);
+    }
+}
+
 static PyMethodDef decoder_methods[] = {
-    {"_decode", (PyCFunction) decoder_decode_fn, METH_VARARGS | METH_KEYWORDS,
+    {"_decode", (PyCFunction) sj_garde_kw<decoder_decode_fn>, METH_VARARGS | METH_KEYWORDS,
      "Décodage brut, sans le protocole serializejson du __call__ (mise à\n"
      "jour d'objet, itération sur fichier)."},
     {nullptr, nullptr, 0, nullptr}
@@ -6066,6 +6101,8 @@ decoder_raw_decode(PyObject* self, PyObject* jsonObject, PyObject* chunkSizeObj)
     Py_ssize_t jsonStrLen;
     const char* jsonStr;
     PyObject* asUnicode = nullptr;
+    Py_buffer vueBytearray;
+    bool tientVue = false;
 
     if (PyUnicode_Check(jsonObject)) {
         jsonStr = PyUnicode_AsUTF8AndSize(jsonObject, &jsonStrLen);
@@ -6081,8 +6118,14 @@ decoder_raw_decode(PyObject* self, PyObject* jsonObject, PyObject* chunkSizeObj)
             return nullptr;
         jsonStr = bytesStr;
     } else if (PyByteArray_Check(jsonObject)) {
-        jsonStr = PyByteArray_AS_STRING(jsonObject);   // NUL-terminé (CPython)
-        jsonStrLen = PyByteArray_GET_SIZE(jsonObject);
+        // CRA-8 : tampon EXPORTÉ pendant tout le parse — un rappel qui
+        // redimensionnerait le bytearray lève BufferError au lieu de libérer
+        // le tampon sous le parseur
+        if (PyObject_GetBuffer(jsonObject, &vueBytearray, PyBUF_SIMPLE) == -1)
+            return nullptr;
+        tientVue = true;
+        jsonStr = (const char*) vueBytearray.buf;   // NUL-terminé (CPython)
+        jsonStrLen = vueBytearray.len;
     } else if (PyObject_HasAttr(jsonObject, read_name)) {
         jsonStr = nullptr;
         jsonStrLen = 0;
@@ -6094,6 +6137,13 @@ decoder_raw_decode(PyObject* self, PyObject* jsonObject, PyObject* chunkSizeObj)
 
     DecoderObject* d = (DecoderObject*) self;
 
+    // la vue se rend aussi quand une exception C++ traverse (relecture) :
+    // sinon le bytearray resterait exporté à vie
+    struct RendVue {
+        Py_buffer* v;
+        bool* tient;
+        ~RendVue() { if (*tient) PyBuffer_Release(v); }
+    } rendVue{&vueBytearray, &tientVue};
     PyObject* result = do_decode(self, jsonStr, jsonStrLen, jsonObject, chunkSize, nullptr,
                                  d->numberMode, d->datetimeMode, d->uuidMode,
                                  d->parseMode);
@@ -6132,8 +6182,26 @@ decoder_decode_fn(PyObject* self, PyObject* args, PyObject* kwargs)
 // poussée amortie, attributs volatils, drapeaux du chemin rapide, queue des
 // doublons. Les chemins rares (défaut de garde, mise à jour d'objet,
 // doublons non résolus) rappellent des aides Python.
+static PyObject* sj_exception_cpp(const std::exception* e);
+
+static PyObject*
+decoder_call_corps(PyObject* self, PyObject* args, PyObject* kwargs);
+
+// FIL-2 : voir sj_exception_cpp
 static PyObject*
 decoder_call(PyObject* self, PyObject* args, PyObject* kwargs)
+{
+    try {
+        return decoder_call_corps(self, args, kwargs);
+    } catch (const std::bad_alloc&) {
+        return sj_exception_cpp(nullptr);
+    } catch (const std::exception& ex) {
+        return sj_exception_cpp(&ex);
+    }
+}
+
+static PyObject*
+decoder_call_corps(PyObject* self, PyObject* args, PyObject* kwargs)
 {
     static char const* kwlist[] = {
         "json",
@@ -9775,25 +9843,25 @@ encoder_ref_impossible(PyObject* self, PyObject* Py_UNUSED(unused))
 }
 
 static PyMethodDef encoder_methods[] = {
-    {"_append_ferme", (PyCFunction) encoder_append_ferme, METH_NOARGS,
+    {"_append_ferme", (PyCFunction) sj_garde<encoder_append_ferme>, METH_NOARGS,
      "Vide le tampon de la liste en cours d'appends et ferme son écrivain."},
-    {"_ref_impossible", (PyCFunction) encoder_ref_impossible, METH_NOARGS,
+    {"_ref_impossible", (PyCFunction) sj_garde<encoder_ref_impossible>, METH_NOARGS,
      "Le dernier encodage a écrit un $ref sans connaître la place du maillon."},
-    {"_index_append_range", (PyCFunction) encoder_index_append_range,
+    {"_index_append_range", (PyCFunction) sj_garde<encoder_index_append_range>,
      METH_VARARGS,
      "Range l'index accumulé par les appends, la liste refermée."},
-    {"_index_append_oublie", (PyCFunction) encoder_index_append_oublie,
+    {"_index_append_oublie", (PyCFunction) sj_garde<encoder_index_append_oublie>,
      METH_NOARGS,
      "Jette l'index accumulé par les appends (fichier vidé, index abandonné)."},
-    {"json_path", (PyCFunction) encoder_json_path, METH_NOARGS,
+    {"json_path", (PyCFunction) sj_garde<encoder_json_path>, METH_NOARGS,
      "Chemin JSON de la valeur en cours d'encodage (None hors encodage)."},
-    {"json_path_id", (PyCFunction) encoder_json_path_id, METH_NOARGS,
+    {"json_path_id", (PyCFunction) sj_garde<encoder_json_path_id>, METH_NOARGS,
      "Identifiant O(1) du chemin courant, à repasser à json_path_from_id()."},
-    {"json_path_from_id", (PyCFunction) encoder_json_path_from_id, METH_O,
+    {"json_path_from_id", (PyCFunction) sj_garde<encoder_json_path_from_id>, METH_O,
      "Chemin JSON correspondant à un identifiant retourné par json_path_id()."},
-    {"json_path_id_of", (PyCFunction) encoder_json_path_id_of, METH_O,
+    {"json_path_id_of", (PyCFunction) sj_garde<encoder_json_path_id_of>, METH_O,
      "Identifiant de chemin d'un dict/liste déjà écrit (mémo memo_refs), sinon None."},
-    {"memo_state_dict", (PyCFunction) encoder_memo_state_dict, METH_O,
+    {"memo_state_dict", (PyCFunction) sj_garde<encoder_memo_state_dict>, METH_O,
      "Mémorise le vrai __dict__ d'un objet sous '<chemin>.__dict__' (rigueur doublons)."},
     {nullptr, nullptr, 0, nullptr}
 };
@@ -10754,7 +10822,11 @@ do_fd_encode(PyObject* value, int fd, size_t chunkSize, bool bloquant,
     }
     PyObject* result;
     int erreur;
-    {
+    // FIL-2 (relecture) : une exception C++ du corps (bad_alloc de agrandit,
+    // d'un conteneur) ne doit pas abandonner l'écrivain ni le flux — elle
+    // devient une erreur ENOMEM et l'écrivain se termine par la voie normale
+    bool rateCpp = false;
+    try {
         FdWriteStream& os = *flux;
         // index de position relevé À L'ÉCRITURE : les bornes viennent du flux
         // lui-même, et les chemins des mêmes segments que les $ref. Réservé à
@@ -10839,7 +10911,15 @@ do_fd_encode(PyObject* value, int fd, size_t chunkSize, bool bloquant,
         if (!persistant)
             ecrivain->reservePlace();
         erreur = os.Erreur();   // à lire AVANT de lâcher l'écrivain
+    } catch (...) {
+        if (!PyGILState_Check())
+            PyEval_RestoreThread(PyGILState_GetThisThreadState());
+        rateCpp = true;
+        result = nullptr;
+        erreur = ENOMEM;
     }
+    if (rateCpp && !PyErr_Occurred())
+        PyErr_NoMemory();
     if (persistant) {
         // l'écrivain et son tampon restent en place pour le maillon suivant ;
         // c'est la fermeture de la liste qui les vide et les détruit
@@ -10853,7 +10933,7 @@ do_fd_encode(PyObject* value, int fd, size_t chunkSize, bool bloquant,
         if (erreur != 0) {
             Py_XDECREF(result);
             errno = erreur;
-            return PyErr_SetFromErrno(PyExc_OSError);
+            return rateCpp ? nullptr : PyErr_SetFromErrno(PyExc_OSError);
         }
         return result;
     }
@@ -10877,7 +10957,7 @@ do_fd_encode(PyObject* value, int fd, size_t chunkSize, bool bloquant,
     if (erreur != 0) {
         Py_XDECREF(result);
         errno = erreur;
-        return PyErr_SetFromErrno(PyExc_OSError);
+        return rateCpp ? nullptr : PyErr_SetFromErrno(PyExc_OSError);
     }
     return result;
 }
@@ -10898,8 +10978,48 @@ wait_writes(PyObject* Py_UNUSED(module), PyObject* Py_UNUSED(unused))
 }
 
 
+// FIL-2 : une exception C++ (bad_alloc d'un conteneur, d'un std::thread)
+// qui franchissait le tp_call appelait std::terminate et abattait le
+// processus ; elle devient MemoryError (ou RuntimeError). Le déroulement
+// relâche ce que tiennent les objets RAII de la pile (PathTracker) ; les
+// références et pointeurs bruts sautés fuient (limite acceptée face à
+// std::terminate). Levée entre Py_BEGIN/END_ALLOW_THREADS, elle arrive ici
+// SANS le GIL : l'état du fil (celui que Py_BEGIN_ALLOW_THREADS a rangé) est
+// repris comme Py_END_ALLOW_THREADS l'aurait fait.
+static PyObject*
+sj_exception_cpp(const std::exception* e)
+{
+    if (!PyGILState_Check())
+        PyEval_RestoreThread(PyGILState_GetThisThreadState());
+    if (!PyErr_Occurred()) {
+        if (e == nullptr)
+            PyErr_NoMemory();
+        else
+            PyErr_SetString(PyExc_RuntimeError, e->what());
+    }
+    return nullptr;
+}
+
+
+static PyObject*
+encoder_call_corps(PyObject* self, PyObject* args, PyObject* kwargs);
+
 static PyObject*
 encoder_call(PyObject* self, PyObject* args, PyObject* kwargs)
+{
+    try {
+        return encoder_call_corps(self, args, kwargs);
+    } catch (const std::bad_alloc&) {
+        ((EncoderObject*) self)->activePathTracker = nullptr;
+        return sj_exception_cpp(nullptr);
+    } catch (const std::exception& ex) {
+        ((EncoderObject*) self)->activePathTracker = nullptr;
+        return sj_exception_cpp(&ex);
+    }
+}
+
+static PyObject*
+encoder_call_corps(PyObject* self, PyObject* args, PyObject* kwargs)
 {
     static char const* kwlist[] = {
         "obj",
@@ -11038,10 +11158,23 @@ encoder_call(PyObject* self, PyObject* args, PyObject* kwargs)
     defaultListFn = sj_rappel(e, self, default_list_name, SJ_ABS_LIST);
     PyObject* classPlanFn = sj_rappel(e, self, class_plan_name, SJ_ABS_PLAN);
 
+    // FIL-5 : le brouillon des listes de nombres est EMPRUNTÉ pour la durée
+    // de l'appel (le GIL est rendu pendant son usage) : un second fil sur le
+    // même Encoder en prend un neuf au lieu d'écrire dans le même ; rendu à
+    // la fin, ou jeté si un autre a été rendu entre-temps
+    struct EmpruntScratch {
+        EncoderObject* e;
+        SjMtScratch* s;
+        ~EmpruntScratch() {
+            if (e->mtScratch == nullptr)
+                e->mtScratch = s;
+            else
+                delete s;
+        }
+    } emprunt{e, e->mtScratch ? e->mtScratch : new SjMtScratch()};
+    e->mtScratch = nullptr;
     PathTracker pathTracker;
-    if (e->mtScratch == nullptr)
-        e->mtScratch = new SjMtScratch();
-    pathTracker.mtScratch = e->mtScratch;
+    pathTracker.mtScratch = emprunt.s;
     if (e->pathNodesHighWater) {
         pathTracker.nodes.reserve(e->pathNodesHighWater);
         pathTracker.registered.reserve(64);
@@ -11684,7 +11817,12 @@ blosc_decompress_chunks_fn(PyObject* Py_UNUSED(self), PyObject* args)
         }
         size_t nbytes = 0, cbytes = 0, blocksize = 0;
         sj_blosc1_cbuffer_sizes(base + offset, &nbytes, &cbytes, &blocksize);
-        if (cbytes < 16 || offset + cbytes > length) {
+        // CRA-7 : les tailles viennent de l'en-tête (32 bits non signés) et
+        // partent en int32 : au-delà, nbytes négatif faisait reculer dest
+        // dans le tampon de sortie ; le total est borné de même
+        if (cbytes < 16 || offset + cbytes > length
+                || nbytes > (size_t) INT32_MAX || cbytes > (size_t) INT32_MAX
+                || total + nbytes > (size_t) PY_SSIZE_T_MAX) {
             valid = false;
             break;
         }
@@ -11751,9 +11889,12 @@ blosc_decompress_chunks_fn(PyObject* Py_UNUSED(self), PyObject* args)
     Py_BEGIN_ALLOW_THREADS
     std::atomic<size_t> next(0);
     std::vector<std::thread> threads;
-    for (int t = 1; t < nthreads; t++)
-        threads.emplace_back(sj_decompress_worker, &jobs, &next, inner_threads,
-                             post);
+    for (int t = 1; t < nthreads; t++) {
+        try {   // FIL-2 : spawn raté -> le fil appelant prend le reste
+            threads.emplace_back(sj_decompress_worker, &jobs, &next,
+                                 inner_threads, post);
+        } catch (...) { break; }
+    }
     sj_decompress_worker(&jobs, &next, inner_threads, post);
     for (std::thread& worker : threads)
         worker.join();
@@ -12250,12 +12391,21 @@ sj_diff_axis0(PyObject* Py_UNUSED(module), PyObject* args)
             Py_ssize_t u1 = std::min<Py_ssize_t>(u0 + per, unites);
             if (u0 >= u1)
                 break;
-            if (blocked)
-                pool.emplace_back(sj_diff_blocks, view.buf, dst, itemsize,
-                                  rows, row_elems, block_rows, u0, u1);
-            else
-                pool.emplace_back(sj_diff_dispatch, view.buf, dst, itemsize,
-                                  u0, u1, row_elems);
+            try {   // FIL-2 : spawn raté -> la tranche se fait sur place
+                if (blocked)
+                    pool.emplace_back(sj_diff_blocks, view.buf, dst, itemsize,
+                                      rows, row_elems, block_rows, u0, u1);
+                else
+                    pool.emplace_back(sj_diff_dispatch, view.buf, dst,
+                                      itemsize, u0, u1, row_elems);
+            } catch (...) {
+                if (blocked)
+                    sj_diff_blocks(view.buf, dst, itemsize, rows, row_elems,
+                                   block_rows, u0, u1);
+                else
+                    sj_diff_dispatch(view.buf, dst, itemsize, u0, u1,
+                                     row_elems);
+            }
         }
         if (blocked)
             sj_diff_blocks(view.buf, dst, itemsize, rows, row_elems,
@@ -12335,8 +12485,13 @@ sj_cumsum_axis0(PyObject* Py_UNUSED(module), PyObject* args)
             Py_ssize_t b1 = std::min<Py_ssize_t>(b0 + per, blocks);
             if (b0 >= b1)
                 break;
-            pool.emplace_back(sj_cumsum_blocks, view.buf, itemsize, rows,
-                              row_elems, block_rows, b0, b1);
+            try {   // FIL-2 : spawn raté -> la tranche se fait sur place
+                pool.emplace_back(sj_cumsum_blocks, view.buf, itemsize, rows,
+                                  row_elems, block_rows, b0, b1);
+            } catch (...) {
+                sj_cumsum_blocks(view.buf, itemsize, rows, row_elems,
+                                 block_rows, b0, b1);
+            }
         }
         sj_cumsum_blocks(view.buf, itemsize, rows, row_elems, block_rows, 0,
                          std::min<Py_ssize_t>(per, blocks));
@@ -12476,72 +12631,81 @@ erreur:
 }
 
 static PyMethodDef functions[] = {
-    {"etat_sans_defauts", (PyCFunction) sj_etat_sans_defauts, METH_VARARGS,
+    {"etat_sans_defauts", (PyCFunction) sj_garde<sj_etat_sans_defauts>, METH_VARARGS,
      "etat_sans_defauts(obj, defauts, proprietes) -> dict : les attributs de"
      " vars(obj) nommés dans defauts, puis les properties de la liste"
      " proprietes, chacun omis s'il vaut son défaut (== défaut ; ou défaut"
      " None et valeur vide non nulle ; ou défaut tuple et valeur == list)."},
-    {"wait_writes", (PyCFunction) wait_writes, METH_NOARGS,
+    {"wait_writes", (PyCFunction) sj_garde<wait_writes>, METH_NOARGS,
      "Attend que les écritures encore en vol soient posées sur le disque,"
      " et relève l'erreur de celle qui aurait raté après le retour de dump."},
-    {"_cumsum_axis0", (PyCFunction) sj_cumsum_axis0, METH_VARARGS,
+    {"_cumsum_axis0", (PyCFunction) sj_garde<sj_cumsum_axis0>, METH_VARARGS,
      "Somme cumulée en place le long de l'axe 0 (tampon, itemsize,"
      " éléments par ligne) — défait la dérivée _diff au chargement."},
-    {"_diff_axis0", (PyCFunction) sj_diff_axis0, METH_VARARGS,
+    {"_diff_axis0", (PyCFunction) sj_garde<sj_diff_axis0>, METH_VARARGS,
      "Dérivée le long de l'axe 0 (tampon, itemsize, éléments par ligne),"
      " rendue en un bytes d'une seule allocation — prepend 0 fusionné."},
-    {"_scan_index", (PyCFunction) sj_scan_index, METH_VARARGS,
+    {"_scan_index", (PyCFunction) sj_garde<sj_scan_index>, METH_VARARGS,
      "Balayage d'index : {chemin: [début, fin]} des conteneurs d'au moins"
      " `seuil` octets (tampon, seuil[, fin du document])."},
-    {"_index_fin", (PyCFunction) sj_index_fin_py, METH_O,
+    {"_index_fin", (PyCFunction) sj_garde<sj_index_fin_py>, METH_O,
      "Fin du document json dans un tampon qui porte peut-être son index."},
-    {"_index_queue", (PyCFunction) sj_index_queue_py, METH_O,
+    {"_index_queue", (PyCFunction) sj_garde<sj_index_queue_py>, METH_O,
      "(fin du document, date de l'index) d'un json à index en commentaire,"
      " None s'il n'en porte pas — sans rien dégonfler."},
-    {"_index_construit", (PyCFunction) sj_index_construit_py, METH_VARARGS,
+    {"_index_construit", (PyCFunction) sj_garde<sj_index_construit_py>, METH_VARARGS,
      "Balaye, compose et range l'index d'un json écrit (json, sidecar ou"
      " None, seuil) ; rend l'index composé."},
-    {"_index_lit", (PyCFunction) sj_index_lit_py, METH_VARARGS,
+    {"_index_lit", (PyCFunction) sj_garde<sj_index_lit_py>, METH_VARARGS,
      "(fin du document, index en json) d'un fichier (json, sidecar ou None),"
      " None s'il n'en porte pas."},
-    {"_scan_appended", (PyCFunction) sj_scan_appended, METH_VARARGS,
+    {"_scan_appended", (PyCFunction) sj_garde<sj_scan_appended>, METH_VARARGS,
      "Scanner C des fichiers d'objets appendés (machine à états de"
      " _json_object_file_iterator.read())."},
-    {"register_serializejson", (PyCFunction) register_serializejson_fn,
+    {"register_serializejson", (PyCFunction) sj_garde<register_serializejson_fn>,
      METH_VARARGS,
      "Enregistre (Encoder, Decoder, serialize_parameters) : leurs __call__"
      " passent en C."},
-    {"loads", (PyCFunction) loads, METH_VARARGS | METH_KEYWORDS,
+    {"loads", (PyCFunction) sj_garde_kw<loads>, METH_VARARGS | METH_KEYWORDS,
      loads_docstring},
-    {"load", (PyCFunction) load, METH_VARARGS | METH_KEYWORDS,
+    {"load", (PyCFunction) sj_garde_kw<load>, METH_VARARGS | METH_KEYWORDS,
      load_docstring},
-    {"dumps", (PyCFunction) dumps, METH_VARARGS | METH_KEYWORDS,
+    {"dumps", (PyCFunction) sj_garde_kw<dumps>, METH_VARARGS | METH_KEYWORDS,
      dumps_docstring},
-    {"dumpb", (PyCFunction) dumpb, METH_VARARGS | METH_KEYWORDS,
+    {"dumpb", (PyCFunction) sj_garde_kw<dumpb>, METH_VARARGS | METH_KEYWORDS,
      dumpb_docstring},
-    {"dump", (PyCFunction) dump, METH_VARARGS | METH_KEYWORDS,
+    {"dump", (PyCFunction) sj_garde_kw<dump>, METH_VARARGS | METH_KEYWORDS,
      dump_docstring},
-    {"load_blosc_library", (PyCFunction) load_blosc_library, METH_O,
+    {"load_blosc_library", (PyCFunction) sj_garde<load_blosc_library>, METH_O,
      "Charge libblosc2 (chemin du .so) pour compresser en C via BloscToBase64."},
-    {"_age_payload", (PyCFunction) age_payload, METH_VARARGS,
+    {"_age_payload", (PyCFunction) sj_garde<age_payload>, METH_VARARGS,
      "Segments age ChaCha20-Poly1305 (clé de flux, données, chiffre[,"
      " préfixe]) : bytes chiffré, ou bytearray clair / None si falsifié."},
-    {"_scrypt", (PyCFunction) sj_scrypt, METH_VARARGS,
+    {"_scrypt", (PyCFunction) sj_garde<sj_scrypt>, METH_VARARGS,
      "scrypt (mot de passe, sel, n, r, p, longueur) par libsodium -> bytes."},
-    {"_chacha20poly1305", (PyCFunction) sj_chacha20poly1305, METH_VARARGS,
+    {"_chacha20poly1305", (PyCFunction) sj_garde<sj_chacha20poly1305>, METH_VARARGS,
      "ChaCha20-Poly1305 IETF (clé, nonce, données, chiffre) par libsodium :"
      " bytes, ou None si l'étiquette ne s'authentifie pas."},
-    {"blosc_set_nthreads", (PyCFunction) blosc_set_nthreads_fn, METH_O,
+    {"blosc_set_nthreads", (PyCFunction) sj_garde<blosc_set_nthreads_fn>, METH_O,
      "Nombre de threads de la libblosc2 chargée (None si non chargée)."},
-    {"blosc_decompress_chunks", (PyCFunction) blosc_decompress_chunks_fn,
+    {"blosc_decompress_chunks", (PyCFunction) sj_garde<blosc_decompress_chunks_fn>,
      METH_VARARGS, blosc_decompress_chunks_docstring},
-    {"_resolve_ref_path", (PyCFunction) resolve_ref_path_fn, METH_VARARGS,
+    {"_resolve_ref_path", (PyCFunction) sj_garde<resolve_ref_path_fn>, METH_VARARGS,
      "Résolution C d'un chemin $ref (root, .attr, [int], ['clé']) depuis"
      " l'objet racine donné ; None = repli python (chemin exotique ou"
      " navigation en échec)."},
     {nullptr, nullptr, 0, nullptr} /* sentinel */
 };
 
+
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
+#include <pthread.h>
+static void
+sj_apres_fork_enfant()
+{
+    enVolApresFork();
+}
+#endif
 
 static int
 module_exec(PyObject* m)
@@ -12556,6 +12720,17 @@ module_exec(PyObject* m)
     if (sjcrypto::sodium_init() < 0) {
         PyErr_SetString(PyExc_ImportError, "sodium_init failed");
         return -1;
+    }
+#endif
+
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
+    // FIL-1 : un enfant de fork n'attend pas les écrivains du parent ; une
+    // seule inscription par processus (module_exec peut revenir par
+    // sous-interpréteur)
+    static bool forkInscrit = false;
+    if (!forkInscrit) {
+        pthread_atfork(nullptr, nullptr, sj_apres_fork_enfant);
+        forkInscrit = true;
     }
 #endif
 

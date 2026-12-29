@@ -94,12 +94,21 @@ segments(const unsigned char* cle, const unsigned char* src, unsigned char* dst,
     std::atomic<bool> ok(true);
     std::vector<std::thread> pool;
     pool.reserve(fils - 1);
-    for (size_t f = 1; f < fils; f++)
-        pool.emplace_back([&, f] {
+    for (size_t f = 1; f < fils; f++) {
+        // FIL-2 : un fil qui ne part pas (system_error) fait sa tranche ici
+        // plutôt que de laisser std::terminate détruire le pool
+        try {
+            pool.emplace_back([&, f] {
+                if (!tranche(cle, src, dst, clair, nseg, nseg * f / fils,
+                             nseg * (f + 1) / fils, enc))
+                    ok = false;
+            });
+        } catch (const std::exception&) {
             if (!tranche(cle, src, dst, clair, nseg, nseg * f / fils,
                          nseg * (f + 1) / fils, enc))
                 ok = false;
-        });
+        }
+    }
     if (!tranche(cle, src, dst, clair, nseg, 0, nseg / fils, enc))
         ok = false;
     for (auto& t : pool)

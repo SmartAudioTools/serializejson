@@ -6,10 +6,10 @@ Baptiste, 28/12/2026 12:33 : « il faudrait faire un plan et un liste de fichier
 urgence avec les items par ordre décroissant d'urgence ».
 Chaque correctif avec son test rouge d'abord.
 
-[A FAIRE - 27/12/2026] blosc_decompress_chunks_fn : nbytes size_t casté en int32, total non borné [CRA-7]
+[FAIT W7 - 29/12/2026] blosc_decompress_chunks_fn : nbytes size_t casté en int32, total non borné [CRA-7]
     rapidjson.cpp:11322-11360.
 
-[A FAIRE - 27/12/2026] bytearray parsé sans export de tampon : use-after-free si un rappel le redimensionne [CRA-8]
+[FAIT W7 - 29/12/2026] bytearray parsé sans export de tampon : use-after-free si un rappel le redimensionne [CRA-8]
     do_decode ; à vérifier.
 
 [A FAIRE - 27/12/2026] Corpus de fuzz minimal sur loads (atheris ou AFL) [CRA-9]

@@ -30,6 +30,7 @@
 #ifndef RAPIDJSON_FdWriteStream_H_
 #define RAPIDJSON_FdWriteStream_H_
 
+#include <new>
 #include "stream.h"
 #include "writerthread.h"
 #include <Python.h>
@@ -331,10 +332,13 @@ private:
     void agrandit(size_t size) {
         char* neuf = (char*) realloc(bufferBegin, size);
         if (neuf == nullptr) {
+            // FIL-3 : rendre la main sur le tampon trop petit faisait écrire
+            // `size` octets au-delà de sa fin ; la garde de l'appel python
+            // (sj_garde, encoder_call) en fait une MemoryError
             if (erreur == 0)
                 erreur = ENOMEM;
-            return;            // Reserve rendra un tampon trop petit : l'erreur
-        }                      // est relevée en fin d'encodage
+            throw std::bad_alloc();
+        }
         chunkSize = size;
         bufferBegin = neuf;
         bufferCursor = neuf;

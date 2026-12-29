@@ -398,6 +398,13 @@ def charge(fichier, chemin_objet, fabrique_decodeur, index=None):
             raise KeyError("%s not found in the index of %s"
                            % (cible, fichier))
         debut, fin = entrees[prefixe]
+        # SEC-9 : un index lu du disque n'est pas cru sur parole — des bornes
+        # hors du fichier ou inversées (f.read d'un compte négatif lit TOUT
+        # le fichier) se signalent comme un index décalé
+        if (type(debut) is not int or type(fin) is not int
+                or not 0 <= debut < fin <= taille):
+            raise IndexDecale("%s: the index of %s points outside the file"
+                              % (prefixe, fichier))
         en_cours.add(cible)
         try:
             f.seek(debut)
@@ -431,4 +438,5 @@ def charge(fichier, chemin_objet, fabrique_decodeur, index=None):
         return objet
 
     with open(fichier, "rb") as f:
+        taille = os.fstat(f.fileno()).st_size
         return charge_chemin(chemin_objet)

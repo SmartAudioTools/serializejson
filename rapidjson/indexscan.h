@@ -666,7 +666,11 @@ inline bool sj_index_degonfle(const char* data, size_t n, std::string& out)
         return false;
     size_t nbytes = 0, cbytes = 0, blocksize = 0;
     sj_blosc1_cbuffer_sizes(data, &nbytes, &cbytes, &blocksize);
-    if (nbytes == 0 || cbytes != n || nbytes >= (size_t) BLOSC2_MAX_BUFFERSIZE)
+    // SEC-9 : la taille annoncée par un sidecar de quelques octets ne fait
+    // plus allouer jusqu'à ~2 Gio — un index de texte ne se dégonfle pas
+    // au-delà de quelques centaines de fois (lz4), borne large à 1024
+    if (nbytes == 0 || cbytes != n || nbytes >= (size_t) BLOSC2_MAX_BUFFERSIZE
+            || nbytes > n * 1024 + (1u << 20))
         return false;
     blosc2_dparams dparams = BLOSC2_DPARAMS_DEFAULTS;
     dparams.nthreads = 1;
@@ -972,13 +976,31 @@ inline bool sj_index_fichier_range(const char* chemin, const char* sidecar,
                 return false;
         } else {
             sj_index_bloc(texte, false, bloc);
-            FILE* fs = fopen(sidecar, "wb");
+            // SEC-9 : écrit à côté puis renommé — un lecteur ne voit jamais
+            // un sidecar à moitié écrit (le sidecar est notre fichier caché :
+            // le renommage ne remplace rien d'autrui)
+            std::string temp(sidecar);
+#ifndef _WIN32
+            temp += ".tmp";
+            temp += std::to_string((long long) getpid());
+#endif
+            FILE* fs = fopen(temp.c_str(), "wb");
             if (fs == nullptr)
                 return false;
             const bool ok = fwrite(bloc.data(), 1, bloc.size(), fs)
                             == bloc.size();
-            if (fclose(fs) != 0 || !ok)
+            if (fclose(fs) != 0 || !ok) {
+#ifndef _WIN32
+                remove(temp.c_str());   // pas d'orphelin (disque plein)
+#endif
                 return false;
+            }
+#ifndef _WIN32  // Windows : rename ne remplace pas, écriture directe gardée
+            if (rename(temp.c_str(), sidecar) != 0) {
+                remove(temp.c_str());
+                return false;
+            }
+#endif
         }
     } else {
         if (remove(sidecar) != 0 && errno != ENOENT)    // l'autre forme

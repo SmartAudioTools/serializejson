@@ -82,3 +82,71 @@ A/A), trois tours, charge 18-26 (`serializejson_essais/equipe/w7/ab_ecriture.py`
 médianes neuf ≤ base sur les 4 cas (objets, dicts-listes, sets, numpy en lignes) ; l'écart
 A/A atteint 20 % : seule conclusion tenable, pas de régression visible. Lecture non mesurée
 (seul le résolveur de chemins `$ref` y change, hors chemin chaud).
+
+## Rang 7 — fils et robustesse (W7, 29/12 après-midi)
+
+Tests neufs dans `tests/test_fils.py`. Chaque test a été vu ROUGE sans son correctif (fichier
+remisé puis rebâti), puis VERT avec. Seule exception : FIL-3, voir plus bas.
+
+- **FIL-6** `_attend_chiffres` : l'élément était retiré de la file avant la levée, donc un
+  second fil n'attendait pas le chiffrement en vol. Désormais on parcourt une copie, on attend
+  chaque futur, et seul le fil qui retire l'élément rend l'erreur.
+- **FIL-1** fork pendant une écriture en vol : l'enfant se bloquait sur des fils qui
+  n'existent pas chez lui. `enVolApresFork` (C, `pthread_atfork`) remplace l'état par un neuf
+  et abandonne l'ancien sans le détruire (ses mutex sont peut-être tenus).
+  `os.register_at_fork` vide de même la file de chiffrement.
+- **FIL-2** une `std::bad_alloc` ou une `std::system_error` (spawn d'un fil) terminait le
+  processus. Toutes les méthodes passent maintenant par `sj_garde`/`sj_garde_kw`, et `__call__`
+  par un try qui donne MemoryError ou RuntimeError. Les spawns de fils échoués se replient sur
+  l'exécution en place. Limite : une exception déroulée en plein encodage peut laisser des
+  compteurs de récursion ou des références non rendues ; c'est préféré à std::terminate.
+- **FIL-3** non reproduit (clé de 100 Mio sous RLIMIT_AS, rendu exact). Correctif défensif :
+  `agrandit` lève bad_alloc au lieu de rendre un tampon trop petit.
+- **FIL-5** `mtScratch` est désormais emprunté pour la durée de l'appel. Un second fil prend
+  un brouillon neuf. Le rouge était 4 fils sur un même Encoder avec des listes de 200 000
+  flottants, qui donnaient des textes faux.
+- **FIL-7** `id_to_path` garde l'objet par référence faible quand c'est possible : l'entrée
+  part à sa mort, et un id réutilisé n'hérite plus du chemin.
+- **CRA-7** une trame blosc annonçant `nbytes > INT32_MAX` donnait SystemError (taille
+  négative). Elle est maintenant refusée comme trame corrompue, et le total est borné.
+- **CRA-8** `Decoder()(bytearray)` parsait sans exporter le tampon : un rappel qui
+  redimensionnait le bytearray le libérait sous le parseur. Le tampon est désormais exporté
+  (le redimensionnement lève BufferError). `rapidjson.loads` copiait déjà et n'était pas touché.
+- **SEC-9** des bornes d'index inversées ou hors du fichier lisaient TOUT le document
+  (`f.read(négatif)`) : elles lèvent maintenant `IndexDecale`. Le dégonflage est borné à
+  1024 × la taille du bloc + 1 Mio, au lieu de 2 Gio. Le sidecar est écrit dans un fichier
+  temporaire puis renommé (POSIX ; écriture directe gardée sous Windows).
+- **FIL-4** non fait : il faut une refonte (serialize_parameters est lu par le C ; le rendre
+  propre à chaque fil change son accès dans les greffons). Laissé au TODO.
+
+Alternative écartée pour FIL-5 : un verrou par Encoder, qui aurait sérialisé les appels
+concurrents alors qu'un brouillon par appel ne coûte qu'une allocation dans le cas concurrent.
+Pour CRA-8, la copie du bytearray, écartée parce qu'elle coûte une copie pleine.
+
+Relecture du rang 7 (relecteur, 9 constats), suites :
+- 5 spawns de fils restants (rendu des nombres, b64 différé, blosc_decompress_chunks, diff,
+  cumsum) : repliés à leur tour. Avec vol de travail, on arrête les spawns et le fil appelant
+  fait le reste. Avec des tranches fixes, la tranche d'un spawn raté se fait sur place.
+  Essai `serializejson_essais/equipe/w7/fil2_nproc.py` (RLIMIT_NPROC = 1) : core dump avec le
+  .so commité, rendu exact avec le neuf.
+- Exception rattrapée sans le GIL (levée entre Py_BEGIN/END_ALLOW_THREADS) :
+  `sj_exception_cpp` reprend l'état du fil (`PyGILState_GetThisThreadState`) comme
+  Py_END_ALLOW_THREADS l'aurait fait.
+- `do_fd_encode` : une exception du corps n'abandonne plus l'écrivain. Elle devient ENOMEM et
+  l'écrivain se termine par la voie normale (MemoryError rendue).
+- La vue du bytearray (CRA-8) est rendue par RAII, même si une exception traverse. Le
+  `.tmp<pid>` du sidecar est retiré si l'écriture échoue.
+- Tests resserrés : CRA-7 exige « corrupted blosc chunked payload » ; dans le test du fork,
+  une erreur de l'enfant échoue aussi.
+- Non corrigé, limite écrite plus haut : les références et les Py_LeaveRecursiveCall sautés
+  quand une exception C++ traverse l'encodage (fuite de l'Encoder dans ce cas rare).
+
+Vérification du rang 7 : PGO ×3 (« PGO terminé », .so de 2 472 336 / 2 472 472 / 2 472 432
+octets), puis 586 tests verts en 3.12.13, 3.13.14 et 3.14.6, goldens propres
+(`serializejson_essais/equipe/w7/pgo_et_suite.log`). A/B d'écriture 3.13 contre le .so de
+dd136be, alterné base/neuf/base, charge ≈ 24 : sans épinglage, numpy_lignes sort à +6 à +15 %
+alors que 75 % de son temps est dans `ReprDouble`, que le rang 7 ne touche pas
+(`ab_rang7.log`). Épinglé sur un seul cœur (`taskset -c 2`, processeur hybride P/E), le neuf
+reste dans l'écart A/A sur les quatre cas (`ab_rang7_epingle.log`) : pas de régression
+établie. L'écart non épinglé est attribué à l'ordonnancement ou au placement PGO ; à
+revérifier au rebuild suivant (piège du CLAUDE.md).

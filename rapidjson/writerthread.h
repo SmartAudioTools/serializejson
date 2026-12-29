@@ -218,9 +218,21 @@ struct EnVol {
     std::vector<PyObject*> aLiberer;
 };
 
-inline EnVol& enVol() {
-    static EnVol e;
+// Tenu par pointeur, jamais détruit : un enfant de fork en reçoit un NEUF
+// (FIL-1) — celui du parent compte des écrivains dont les fils n'existent pas
+// dans l'enfant, et son verrou a pu être pris au moment du fork ; l'ancien
+// est abandonné, pas détruit.
+inline EnVol*& enVolPtr() {
+    static EnVol* e = new EnVol;
     return e;
+}
+
+inline EnVol& enVol() {
+    return *enVolPtr();
+}
+
+inline void enVolApresFork() {
+    enVolPtr() = new EnVol;
 }
 
 class WriterThread {
@@ -343,8 +355,14 @@ public:
         // compresseur d'avance, lancé au premier bloc Compresse seulement :
         // un dump sans compression ne paie aucun thread. Un seul déposant
         // par écrivain — pas de course sur joinable().
-        if (!worker.joinable())
-            worker = std::thread(&WriterThread::boucleWorker, this);
+        // FIL-2 : compresseur refusé (system_error) = pas d'avance, le fil
+        // d'écriture compresse lui-même les blocs AFaire qu'il sort
+        if (!worker.joinable()) {
+            try {
+                worker = std::thread(&WriterThread::boucleWorker, this);
+            } catch (const std::exception&) {
+            }
+        }
         aBloc.notify_one();
         aTache.notify_one();
         depuisControle += taille;
@@ -645,7 +663,14 @@ private:
             tache.swap(apres);
         }
         if (tache && erreur() == 0) {
-            const int rate = tache();
+            // FIL-2 : la tâche de fin (rangement d'index) alloue ; un
+            // bad_alloc ici appelait std::terminate depuis le fil
+            int rate;
+            try {
+                rate = tache();
+            } catch (const std::exception&) {
+                rate = ENOMEM;
+            }
             if (rate)
                 manque(rate);
         }
