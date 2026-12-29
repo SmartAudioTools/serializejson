@@ -45,7 +45,7 @@ Some of the main features:
 - rebuilds objects as the parse goes (``rehydrate=True``, the default): with ``obj=``, existing objects are updated recursively in place instead of being replaced (identities kept, constructor arguments reconciled one by one), which allows to save and restore a complete application state, Qt widgets included.
 - Qt (PySide6 by default through ``qtpy6``): signal/slot connections, whole widget trees (``qt_tree=True``), QTimer/QAction state, enums and QImage are serializable.
 - ``datetime.datetime`` is written as readable `RFC 9557 <https://www.rfc-editor.org/rfc/rfc9557>`_ text (``"2026-10-02T16:30:00+02:00[Europe/Paris]"``), ``ZoneInfo`` time zones included.
-- filters attribute starting with "_" by default (unlike pickle). You can keep them if wanted with `filter_ = False`.
+- filters attribute starting with "_" by default (unlike pickle). You can keep them if wanted with ``attributes_filter=False``.
 - numpy arrays can be serialized as lists with automatic conversion in both ways or in a conservative way.
 - supports circular references and serialize only once duplicated objects, lists and dictionaries, using "$ref" key an path to the first occurance in the json : `{"$ref": "root.xxx.elt"}`.
 - accepts json with comment (// and /\* \*/) if `accept_comments = True`.
@@ -53,7 +53,7 @@ Some of the main features:
 - serializejson is easly interoperable outside of the Python ecosystem with this recognition of objects from keys names or with `__class__` translation between python and other language classes.
 - dump and load support string path.
 - can iteratively encode (with append) and decode (with iterator) a list in json file, which helps saving memory space during the process of serialization and deserialization and useful for logs.
-- can write a position index beside the json (``index="sidecar"``) or at its end (``index="comment"``), and then load a single object from its path — ``load("base.json", path="root['clients'][3].name")`` — without parsing the rest of the document.
+- ``dump`` to a named file writes by default a position index beside the json (``index="sidecar"``; ``index="comment"`` puts it at its end, ``index=None`` writes none), and ``load`` can then load a single object from its path — ``load("base.json", path="root['clients'][3].name")`` — without parsing the rest of the document.
 - can encrypt with a password (``encryption_key="…"``) in the standard `age <https://age-encryption.org>`_ format, as binary or as ASCII armor (``encryption_in_base64``).
 - runs in the browser under `Pyodide <https://pyodide.org>`_ (WebAssembly wheel), encryption included.
 
@@ -70,8 +70,9 @@ Benchmarks against pickle
 =========================
 
 All charts below compare serializejson **with its default settings** (level 1
-of the ``bytes_compression="smart"`` ladder: zigzag → bitshuffle → lz4 level
-1, base64 and JSON envelope **included**) against ``pickle.dumps``
+of the ``bytes_compression="smart"`` ladder for ``dumps``/``dumpb``: zigzag →
+bitshuffle → lz4 level 1; level 6 for ``dump``/``append`` to a file, whose
+compression runs in the writing thread; base64 and JSON envelope **included**) against ``pickle.dumps``
 protocol 4, on REAL corpora (photographic and screenshot images, SQAM audio
 references, and the whole set concatenated into a single 200 MB array as the
 out-of-cache case).
@@ -198,6 +199,9 @@ Installation
 
     pip install git+https://github.com/SmartAudioTools/serializejson.git
 
+This builds the C++ extension from source (a native ``.so``): it needs a C++
+compiler and the Python headers.
+
 Examples
 ================
 
@@ -314,8 +318,8 @@ Both cost the same to build and to use. On a 5.9 MB document of 50 objects
 (0.08 %), loading one object takes 0.26 ms against 7.4 ms for the whole
 document (×28), and 0.03 ms for a lone attribute. The price is at writing
 time: the index is built by scanning the produced json at about 30 MB/s, here
-198 ms against 6.3 ms to write the file — nothing is paid when the index is
-not asked for. ``index_threshold`` (1024 bytes by default) is the lever:
+198 ms against 6.3 ms to write the file — and it is paid by default, since
+``dump`` to a named file writes the sidecar index unless ``index=None``. ``index_threshold`` (1024 bytes by default) is the lever:
 containers smaller than that are not indexed, which keeps the index marginal
 but leaves small objects to be reached through their ancestor.
 
@@ -324,7 +328,8 @@ but leaves small objects to be reached through their ancestor.
 ``encryption_key`` encrypts in the `age <https://age-encryption.org>`_ v1
 format (scrypt + ChaCha20-Poly1305), checked against age's official test
 vectors: the file opens with ``age --decrypt`` as well. No extra package:
-libsodium is linked into the C extension, the same on every platform.
+libsodium is linked into the C extension of the Linux x86_64 and Pyodide
+wheels.
 
 .. code-block:: python
 
