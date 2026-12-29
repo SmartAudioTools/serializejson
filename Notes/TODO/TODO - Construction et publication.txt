@@ -8,7 +8,7 @@ urgence avec les items par ordre décroissant d'urgence ».
 [A FAIRE - 27/12/2026] Tests de non-régression des bloquants (json hostile, aller-retours de bytes, numpy muté…) [PUB-2]
     La suite (424 verts ×3) ne voit aucun des sept bloquants. Les écrire rouges, avec SEC/CRA/DAT.
 
-[A FAIRE - 27/12/2026] Les tests réécrivent des fichiers suivis de tests/serialized à chaque run [PUB-6]
+[FAIT - 29/12/2026, W5 → Notes/DONE/2026-12-29 - Construction et proprete du depot.md] [A FAIRE - 27/12/2026] Les tests réécrivent des fichiers suivis de tests/serialized à chaque run [PUB-6]
     + .dumps_times.json / .loads_times.json non suivis. Écrire ailleurs (tmp_path) ou ignorer.
 
 

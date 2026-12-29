@@ -19,3 +19,14 @@ rapidjson/rapidjson.cpython-310-*.so
 rapidjson/rapidjson.cpython-311-*.so
 # régénérés par chaque construction (setup.py egg_info/sdist) : jamais suivis (DEP-4)
 *.egg-info/
+
+# jamais suivis (DEP-2) : clone épinglé de c-blosc2 + rapidjson/blosc2_determinisme.patch
+# (construit_wasm.sh vérifie commit et patch), journaux de construction et de CI,
+# rapports et sons des bancs, rapports PDF de tests/lance_batterie.py
+c-blosc2/
+*.log
+rapports_benchmarks/
+sons_benchmarks/
+tests/rapport_batterie_*.pdf
+# fourches de ressources macOS (AppleDouble), jamais des données
+._*

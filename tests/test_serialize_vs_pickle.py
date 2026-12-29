@@ -2,8 +2,11 @@
 import pickle
 import io
 import codecs
+import os
+import tempfile
+from pathlib import Path
 from time import perf_counter
-from serializejson._smartframework.files import joinPath, directory, removeExistingPathAndCreateFolder
+from serializejson._smartframework.files import removeExistingPathAndCreateFolder
 from serializejson._smartframework.tools.objects import deepCompare
 
 
@@ -90,7 +93,23 @@ myNamedTuple = MyNamedTuple(**{
 """
 
 
-def test_serialize_vs_pickle():
+def _dossier_goldens(tmp_path):
+    """Dossier des sérialisations témoins (une par sérialiseur) et des temps.
+
+    Par défaut le tmp_path du test : un run ne réécrit plus les fichiers suivis
+    de tests/serialized. SERIALIZEJSON_GOLDENS=<dossier> les écrit là :
+    tests/serialized pour régénérer les références après un changement de
+    format (puis git diff), un dossier par version pour lance_batterie.py."""
+    dossier = os.environ.get("SERIALIZEJSON_GOLDENS")
+    if not dossier:
+        return str(tmp_path)
+    dossier = os.path.normpath(dossier)  # cleanPath de _smartframework change "//" en antislashs
+    os.makedirs(dossier, exist_ok=True)
+    return dossier
+
+
+def test_serialize_vs_pickle(tmp_path):
+    goldens = _dossier_goldens(tmp_path)
     # --- SERIALIZERS -------------------------------------------------------------
     bytesIO = io.BytesIO()
 
@@ -252,7 +271,7 @@ def test_serialize_vs_pickle():
             dumps_times_by_type[serializerName] = dict()
             loads_times_by_type[serializerName] = dict()
         print("\n" + serializerName.upper() + ":\n")
-        serializerDumpsPath = joinPath(directory(__file__) + "/serialized", serializerName, "txt")
+        serializerDumpsPath = os.path.join(goldens, serializerName + ".txt")
         all_ok = True
         removeExistingPathAndCreateFolder(serializerDumpsPath)
         for categoryName, categoryDict in objects.items():
@@ -424,14 +443,16 @@ def test_serialize_vs_pickle():
 
     serializejson.dump(
         dumps_times_by_type,
-        directory(__file__) + "/serialized/dumps_times.json",
+        os.path.join(goldens, "dumps_times.json"),
         sort_keys=False,
     )
     serializejson.dump(
         loads_times_by_type,
-        directory(__file__) + "/serialized/loads_times.json",
+        os.path.join(goldens, "loads_times.json"),
         sort_keys=False,
     )
+    # dump() vers un chemin est asynchrone : finir les écritures tant que tmp_path existe
+    serializejson._attend_ecritures()
 
     print(
         "Dumps -------------\n"
@@ -460,4 +481,4 @@ def test_serialize_vs_pickle():
 
 
 if __name__ == "__main__":
-    test_serialize_vs_pickle()
+    test_serialize_vs_pickle(Path(tempfile.mkdtemp(prefix="serializejson_goldens_")))

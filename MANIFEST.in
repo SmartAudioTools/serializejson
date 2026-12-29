@@ -14,4 +14,4 @@ prune docs
 prune docs_source
 prune tests
 prune .github
-exclude my_list.json requirements.txt Makefile make.bat CLAUDE.md .directory .hgignore .ignore
+exclude Makefile make.bat CLAUDE.md .directory .hgignore .ignore

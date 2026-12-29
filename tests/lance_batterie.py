@@ -39,21 +39,20 @@ def normalise(octets):
         octets)
 
 
-def restaurer_goldens():
-    subprocess.run(["git", "checkout", "--", "tests/serialized/", "my_list.json"],
-                   cwd=RACINE, capture_output=True)
-
-
 def lancer():
     resultats = []
     reference = None
-    dossier_ref = Path(tempfile.mkdtemp(prefix="batterie_goldens_"))
+    # chaque version écrit ses goldens dans son propre dossier
+    # (SERIALIZEJSON_GOLDENS, lu par test_serialize_vs_pickle) : les fichiers
+    # suivis de tests/serialized ne sont jamais touchés
+    dossier_runs = Path(tempfile.mkdtemp(prefix="batterie_goldens_"))
     for v in VERSIONS:
-        restaurer_goldens()
+        goldens = dossier_runs / v
         t0 = time.perf_counter()
         p = subprocess.run([VENV.format(v=v), "-m", "pytest", "-q",
                             "-p", "no:typeguard"],
-                           cwd=RACINE, capture_output=True, text=True)
+                           cwd=RACINE, capture_output=True, text=True,
+                           env={**os.environ, "SERIALIZEJSON_GOLDENS": str(goldens)})
         duree = time.perf_counter() - t0
         derniere = p.stdout.strip().splitlines()[-1] if p.stdout.strip() else p.stderr.strip()[-120:]
         m = re.search(r"(\d+) passed", derniere)
@@ -62,13 +61,11 @@ def lancer():
         echecs = int(m.group(1)) if m else 0
         # goldens de CETTE run, comparés à la première version
         diffs = []
-        for f in sorted((RACINE / "tests/serialized").glob("*.txt")):
+        for f in sorted(goldens.glob("*.txt")):
             if EXCLUS.search(f.name):
                 continue
-            if reference is None:
-                shutil.copy(f, dossier_ref / f.name)
-            else:
-                ref = dossier_ref / f.name
+            if reference is not None:
+                ref = dossier_runs / reference / f.name
                 if not ref.exists() or (normalise(ref.read_bytes())
                                         != normalise(f.read_bytes())):
                     diffs.append(f.name)
@@ -77,8 +74,7 @@ def lancer():
         resultats.append({"version": v, "passes": passes, "echecs": echecs,
                           "duree": duree, "diffs": diffs,
                           "retour": p.returncode, "ligne": derniere})
-    restaurer_goldens()
-    shutil.rmtree(dossier_ref, ignore_errors=True)
+    shutil.rmtree(dossier_runs, ignore_errors=True)
     return resultats
 
 
@@ -136,7 +132,7 @@ def rapport_pdf(resultats, chemin):
             y -= 0.018
     ax.text(0.05, 0.06,
             "Batterie : pytest -q -p no:typeguard sur chaque venv, goldens\n"
-            "restaurés entre les runs (git checkout), identité octet à octet\n"
+            "écrits par version dans un dossier temporaire, identité octet à octet\n"
             "des goldens d'une run fraîche entre les cinq versions\n"
             "(times et pickle exclus : sorties de pickle lui-même ;\n"
             "listes contenant NaN triées avant comparaison : l'ordre d'un\n"

@@ -5,17 +5,17 @@ Source : Notes/AUDIT 2026-12-27 - Audit complet du depot.md (§ 1), chantier H.
 Baptiste, 28/12/2026 12:33 : « il faudrait faire un plan et un liste de fichier TODO par thèmatique, puis un TODO
 urgence avec les items par ordre décroissant d'urgence ».
 
-[A FAIRE - 27/12/2026] c-blosc2/ porte des modifications locales sans patch versionné [DEP-1]
+[FAIT - 29/12/2026, W5 → Notes/DONE/2026-12-29 - Construction et proprete du depot.md] [A FAIRE - 27/12/2026] c-blosc2/ porte des modifications locales sans patch versionné [DEP-1]
     blosc2.c et context.h modifiés, dossier ni suivi ni ignoré (61 Mo) : la roue dépend d'un état non reproductible.
 
-[A FAIRE - 27/12/2026] .gitignore incomplet : c-blosc2/, *.log, *.pdf, rapports_benchmarks/, sons_benchmarks/ [DEP-2]
+[FAIT - 29/12/2026, W5 → Notes/DONE/2026-12-29 - Construction et proprete du depot.md] [A FAIRE - 27/12/2026] .gitignore incomplet : c-blosc2/, *.log, *.pdf, rapports_benchmarks/, sons_benchmarks/ [DEP-2]
     79 fichiers non suivis, dont ci_echec.log à la racine.
 
-[A FAIRE - 27/12/2026] Fichiers morts [DEP-3]
+[FAIT - 29/12/2026, W5 → Notes/DONE/2026-12-29 - Construction et proprete du depot.md] [A FAIRE - 27/12/2026] Fichiers morts [DEP-3]
     requirements.txt (blosc, jinja2==3.0.3), setup.cfg commenté, scripts/*.bat, Notes/testCircularRef.py,
     rapidjson/consolide_nuit.sh, _smartframework/files et serialize, 26 Notes/*.rtf. tests/objects/*.py sans
     référence par nom : vérifier le chargement dynamique avant tout retrait.
 
 [A FAIRE - 27/12/2026] 74 fichiers suivis en CRLF (piège sed -i déjà payé) [DEP-6]
 
-[A FAIRE - 27/12/2026] .git à 428 Mo, PNG images_benchmarks/clic de 3 à 3,6 Mo chacun [DEP-7]
+[EN COURS W5 : git gc à lancer par Baptiste, ≈ 430 → 190 Mo, mesures au DONE 2026-12-29 - Construction et proprete] [A FAIRE - 27/12/2026] .git à 428 Mo, PNG images_benchmarks/clic de 3 à 3,6 Mo chacun [DEP-7]
