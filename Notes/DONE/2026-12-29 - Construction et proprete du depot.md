@@ -71,7 +71,14 @@ Mesures : 3058 objets libres pour 421,8 Mio, un pack de 8 Mio. Un repack de tout
 gagnerait ≈ 240 Mo SANS réécrire l'historique. Le poids atteignable vient des `.so` commités à
 chaque build (≈ 120-140 versions par interpréteur, ≈ 1 Go décompressé) ; les 3 PNG `clic`
 (9,7 Mo) sont un corpus du banc (`lance_benchmarks.py` parcourt les sous-dossiers) et ne gagnent
-rien hors réécriture. Rien n'a été fait sur `.git` : décisions à Baptiste (voir « reste »).
+rien hors réécriture.
+
+Décision de Baptiste (29/12 09:35) : `git gc` seul, depuis son compte. L'arrêt du suivi des `.so`
+et la réécriture de l'historique sont écartés : le premier sort de mon périmètre, la seconde
+casse les clones existants. J'ai d'abord joué le `git gc` à blanc sur un clone (FIN 0, 188 Mo).
+Baptiste l'a lancé à 12:40 ; `gc.log` se termine par `FIN 0`. Le `.git` passe de 432 à 187 Mo
+(0 objet libre, pack de 186,27 Mio). `git fsck --connectivity-only` rend 0 et ne signale que des
+objets fantômes (« dangling »), sans aucune erreur.
 
 ## Niveau de preuve
 
@@ -99,8 +106,6 @@ Aucun échec dans mes fichiers :
 
 ## Reste
 
-- DEP-7 : `git gc` (≈ 430 → 190 Mo) ; objets possédés par `nobody`, à lancer depuis le compte
-  de Baptiste. Arrêter de suivre les `.so` (roues CI) ou réécrire l'historique : décisions de
-  Baptiste, hors de mon périmètre (`rapidjson/*.so`).
-- `.rtf` de `Notes/` : garder, ou convertir/retirer, décision de Baptiste.
+- Arrêter de suivre les `.so` (roues CI) : non demandé, hors de mon périmètre (`rapidjson/*.so`).
+- `.rtf` de `Notes/` : gardés (décision de Baptiste, 29/12 09:35).
 - DEP-6 (CRLF) : non traité, signalé au Superviseur.

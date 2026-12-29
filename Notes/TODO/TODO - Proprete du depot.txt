@@ -18,4 +18,4 @@ urgence avec les items par ordre décroissant d'urgence ».
 
 [A FAIRE - 27/12/2026] 74 fichiers suivis en CRLF (piège sed -i déjà payé) [DEP-6]
 
-[EN COURS W5 : git gc à lancer par Baptiste, ≈ 430 → 190 Mo, mesures au DONE 2026-12-29 - Construction et proprete] [A FAIRE - 27/12/2026] .git à 428 Mo, PNG images_benchmarks/clic de 3 à 3,6 Mo chacun [DEP-7]
+[FAIT - 29/12/2026, W5 : git gc lancé par Baptiste, .git 432 → 187 Mo, fsck sans erreur ; mesures au DONE 2026-12-29 - Construction et proprete] [A FAIRE - 27/12/2026] .git à 428 Mo, PNG images_benchmarks/clic de 3 à 3,6 Mo chacun [DEP-7]
