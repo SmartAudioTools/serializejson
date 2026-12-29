@@ -5,25 +5,25 @@ Source : Notes/AUDIT 2026-12-27 - Audit complet du depot.md (§ 2, § 3, § 5).
 Baptiste, 28/12/2026 12:33 : « il faudrait faire un plan et un liste de fichier TODO par thèmatique, puis un TODO
 urgence avec les items par ordre décroissant d'urgence ».
 
-[EN COURS W8] loads(json, iterator=True) ignore json ; load(..., iterator=True) ignore obj [API-1]
+[FAIT - 29/12/2026 bcaf1c7] loads(json, iterator=True) ignore json ; load(..., iterator=True) ignore obj [API-1]
     __init__.py:477-515 (R).
 
-[EN COURS W8] add_jsonpath=True lève AttributeError dès que la racine est un dict [API-2]
+[FAIT - 29/12/2026 bcaf1c7] add_jsonpath=True lève AttributeError dès que la racine est un dict [API-2]
     __init__.py:2643, 3776 (R).
 
-[EN COURS W8] _get_recognized_classes_dict : classe par nom ou à __slots__ seuls -> AttributeError [API-3]
+[FAIT - 29/12/2026 bcaf1c7] _get_recognized_classes_dict : classe par nom ou à __slots__ seuls -> AttributeError [API-3]
     __init__.py:4385-4412 (R).
 
-[EN COURS W8] clear() sans fichier lève AttributeError fp ; n'attend pas les écritures en vol [API-4]
+[FAIT - 29/12/2026 bcaf1c7] clear() sans fichier lève AttributeError fp ; n'attend pas les écritures en vol [API-4]
     __init__.py:1445-1461 (R) ; ne ferme pas l'ancien fp.
 
-[EN COURS W8] dumps(module) lève AttributeError (ModuleType -> serializejson_function) [API-5]
+[FAIT - 29/12/2026 bcaf1c7] dumps(module) lève AttributeError (ModuleType -> serializejson_function) [API-5]
     plugins/serializejson_builtins.py:229 ; la fonction de la l.220 est morte (R).
 
-[EN COURS W8] plugins/module_name.py : gabarit oublié qui importe tout module_name.py du sys.path [API-6]
+[FAIT - 29/12/2026 bcaf1c7] plugins/module_name.py : gabarit oublié qui importe tout module_name.py du sys.path [API-6]
     plugins/module_name.py:6. À retirer.
 
-[EN COURS W8] pickle_PyQt5_PySide2 remplace __reduce__ de 8 classes Qt à l'import [API-7]
+[FAIT - 29/12/2026 bcaf1c7] pickle_PyQt5_PySide2 remplace __reduce__ de 8 classes Qt à l'import [API-7]
     Effet sur toute l'application : à décider (intention ou accident). :84 « __reduce » au lieu de « __reduce__ ».
     Baptiste, 29/12 15:06 (dicté) : greffon codé pour rendre picklables des objets Qt qui ne le sont pas,
     « pour pouvoir rebasculer sur pickle plus tard » plutôt que sérialiser en json : INTENTION, pas accident.

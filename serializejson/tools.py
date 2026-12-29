@@ -1345,6 +1345,48 @@ valid_char_for_var_name = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVW
 
 
 def from_name(path, accept_dict_as_object=False, materialize=None, **variables):
+    """Voir `_from_name` ; relit aussi les chemins de l'ANCIENNE grammaire.
+
+    Avant DAT-5, une clé ['...'] s'écrivait sans échappement et le segment se
+    fermait sur le premier « '] » : une clé finissant par « \\ » ou contenant
+    « \\\\ » ne se relit plus dans la grammaire échappée. Si la lecture échoue,
+    le chemin est réécrit dans la grammaire actuelle et relu [DAT-13].
+    """
+    try:
+        return _from_name(path, accept_dict_as_object, materialize, **variables)
+    except Exception:
+        neuf = _chemin_ancien_vers_neuf(path) if "\\" in path else path
+        if neuf == path:
+            raise
+        try:
+            return _from_name(neuf, accept_dict_as_object, materialize,
+                              **variables)
+        except Exception:
+            pass
+        raise
+
+
+def _chemin_ancien_vers_neuf(path):
+    from serializejson.indexation import chemin_cle
+
+    morceaux = []
+    i = 0
+    while True:
+        debut = path.find("['", i)
+        if debut < 0:
+            morceaux.append(path[i:])
+            return "".join(morceaux)
+        fin = path.find("']", debut + 2)
+        if fin < 0:
+            morceaux.append(path[i:])
+            return "".join(morceaux)
+        morceaux.append(path[i:debut + 2])
+        morceaux.append(chemin_cle(path[debut + 2:fin]))
+        morceaux.append("']")
+        i = fin + 2
+
+
+def _from_name(path, accept_dict_as_object=False, materialize=None, **variables):
     """fonction qui permet d'evaluer une expression pour acceder à une valeure à partir de son nom qualifié
     fonctionne comme eval, mais securisé en acceptant juste la qualification avec "." et l'indexation avec des []
     ATTENTION cette fonction n'a pas été testée à fond,il faudrait ecrire des tests!

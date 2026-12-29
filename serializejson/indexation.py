@@ -66,7 +66,7 @@ _JETONS = re.compile(rb'"(?:[^"\\]|\\.)*"|[][{}:,]')
 _REF = re.compile(rb'\{"\$ref": "((?:[^"\\]|\\.)*)"\}')
 
 # segments de la grammaire des chemins, dans l'ordre où ils s'écrivent
-_SEGMENT = re.compile(r"\['(?:\\[\\']|(?!'\]).)*'\]|\[\d+\]|\.[^.\[]+")
+_SEGMENT = re.compile(r"\['(?:\\[\\']|(?!'\]).)*'\]|\[\d+\]|\.[^.\[]+", re.S)  # re.S : une clé peut contenir un saut de ligne
 
 
 def chemin_cle(key):
@@ -363,6 +363,100 @@ def _resolveur(decodeur, charge_externe):
     return resolve
 
 
+# octets relus de part et d'autre d'une tranche, d'abord ; la fenêtre double
+# tant que les blancs (indentation profonde) ou la clé la remplissent
+_FENETRE = 256
+_BLANCS = b" \t\r\n"
+# segment ['...'] : les échappements de chemin_cle défaits (« \\ », « \'] »)
+_DESECHAPPE = re.compile(r"\\(.)")
+
+
+def _bien_borne(f, debut, fin, prefixe):
+    # DAT-8 : la fraîcheur de l'index est la TAILLE du document ; réécrit à
+    # taille égale, ses entrées tombent encore sur des conteneurs mais plus
+    # forcément sur LE BON. On relit ce qui entoure la tranche : derrière elle
+    # « , » ou la fermeture de son parent ; devant elle la clé du dernier
+    # segment suivie de « : », ou « [ » / « , » pour un élément de liste.
+    # Une valeur json qui commence au bon endroit a une fin unique : clé juste
+    # et tranche qui se relit entière, c'est l'objet demandé.
+    # Reste non attrapé : un ÉLÉMENT de liste dont le rang a changé et dont la
+    # place tombe pile sur le début d'un autre élément (aucun texte n'y dit le
+    # rang ; le compter coûterait la lecture du parent).
+    segment = _SEGMENT.findall(prefixe)[-1]
+    liste = segment[1:2].isdigit()
+    if liste:
+        cle = None
+    elif segment.startswith("['"):
+        cle = _DESECHAPPE.sub(r"\1", segment[2:-2])
+    else:
+        cle = segment[1:]
+    # derrière : premier octet non blanc (fenêtre doublée tant que blanche)
+    largeur = _FENETRE
+    while True:
+        f.seek(fin)
+        queue = f.read(largeur)
+        suite = queue.lstrip(_BLANCS)
+        if suite or len(queue) < largeur:
+            break
+        largeur *= 2
+    q = suite[:1]
+    if q == b"/":
+        # un commentaire json (/* */, //) peut suivre la valeur : on ne sait
+        # pas juger, l'index est cru comme avant DAT-8
+        return True
+    if q not in (b",", b"]", b"}"):
+        return False
+    # devant : verdict None = la fenêtre ne suffisait pas, on la double
+    largeur = _FENETRE + (0 if liste else 6 * len(prefixe))
+    while True:
+        avant = max(0, debut - largeur)
+        f.seek(avant)
+        tete = f.read(debut - avant)
+        verdict = _verdict_tete(tete, liste, cle, prefixe, avant == 0, q)
+        if verdict is False and (b"*/" in tete or b"//" in tete):
+            # un commentaire json (/* */, //) peut séparer la clé de sa valeur :
+            # on ne sait pas juger, l'index est cru comme avant DAT-8
+            return True
+        if verdict is not None:
+            return verdict
+        largeur *= 2
+
+
+def _verdict_tete(tete, liste, cle, prefixe, au_debut, q):
+    tete = tete.rstrip(_BLANCS)
+    if not tete:
+        return False if au_debut else None
+    if liste and tete[-1:] != b":":
+        return tete[-1:] in (b"[", b",") and q in (b",", b"]")
+    # (un attribut nommé « a[0] » finit lui aussi par [N] : voie de la clé)
+    if tete[-1:] != b":" or q not in (b",", b"}"):
+        return False
+    tete = tete[:-1].rstrip(_BLANCS)
+    if not tete:
+        return False if au_debut else None
+    if tete[-1:] != b'"':
+        return False
+    # le guillemet ouvrant est le plus proche qui donne une chaîne json
+    # valide précédée de « { » ou « , » (un \" intérieur ne l'est pas)
+    i = len(tete) - 1
+    while True:
+        i = tete.rfind(b'"', 0, i)
+        if i < 0:
+            return False if au_debut else None
+        devant = tete[:i].rstrip(_BLANCS)
+        if not devant and not au_debut:
+            return None
+        if devant[-1:] in (b"{", b","):
+            try:
+                k = json.loads(tete[i:])
+            except ValueError:
+                continue
+            # nom d'attribut porteur d'un point : root.a.b désigne « a.b »
+            # (ou « a[0] » : root.a[0] désigne l'attribut « a[0] »)
+            return k == cle or (
+                ("." in k or "[" in k) and prefixe.endswith("." + k))
+
+
 def charge(fichier, chemin_objet, fabrique_decodeur, index=None):
     """Load one object of a json file, using its index.
 
@@ -420,6 +514,9 @@ def charge(fichier, chemin_objet, fabrique_decodeur, index=None):
                     or tranche[-1:] != (b"}" if tranche[:1] == b"{" else b"]")):
                 raise IndexDecale("%s: the index of %s does not fall on a "
                                   "container" % (prefixe, fichier))
+            if prefixe != "root" and not _bien_borne(f, debut, fin, prefixe):
+                raise IndexDecale("%s: the index of %s is stale, the document"
+                                  " changed under it" % (prefixe, fichier))
             if b'"$ref"' in tranche:
                 tranche = rebase_refs(tranche, prefixe)
                 decodeur = fabrique_decodeur()

@@ -22,13 +22,13 @@ urgence avec les items par ordre décroissant d'urgence ».
 [FAIT W7 - 29/12/2026] (ouvert le 27/12/2026) Plan d'attributs ignore memoContainers : $ref dans le texte d'une clé tuple [DAT-7]
     rapidjson.cpp:8905-9110, probable.
 
-[A FAIRE - 27/12/2026] Index périmé à taille égale : rend un AUTRE objet sans erreur [DAT-8]
+[FAIT W9 - 29/12/2026] Index périmé à taille égale : rend un AUTRE objet sans erreur [DAT-8]
     indexation.py:267-281 (fraîcheur = root == [0, taille]), probable.
 
-[A FAIRE - 27/12/2026] Références empruntées tenues pendant RECURSE (default() qui mute le conteneur) [DAT-9]
+[FAIT W9 - 29/12/2026] Références empruntées tenues pendant RECURSE (default() qui mute le conteneur) [DAT-9]
     listes 7049-7081, 7179 ; dicts 7470, 7543, 7627, 7735 ; __getstate__ 8451 ; recette 8739-8759 ; plan 8933-9098.
 
-[EN COURS W8] Use-after-free coercedKey (API rapidjson directe seulement) [DAT-10]
+[FAIT - 29/12/2026 bcaf1c7] Use-after-free coercedKey (API rapidjson directe seulement) [DAT-10]
     7724-7730 ; rj.dumps(..., MM_COERCE_KEYS_TO_STRINGS|MM_SORT_KEYS) -> {"2":1,"2":2,"2":3}.
     serializejson passe MM_ONLY_DICTS : non atteint par l'API publique.
 
@@ -43,14 +43,14 @@ urgence avec les items par ordre décroissant d'urgence ».
     sérialiser les dumps vers un même chemin, faire remonter l'échec du rename. Code de
     l'essai : serializejson_essais/equipe/w7/__init__avec_DAT11.py.
 
-[A FAIRE - 29/12/2026] Ancien json : clé finissant par « \ » ou contenant « \\ » visée par un $ref [DAT-13]
+[FAIT W9 - 29/12/2026] Ancien json : clé finissant par « \ » ou contenant « \\ » visée par un $ref [DAT-13]
     Depuis DAT-5 (échappement « \\ » et « \'] » dans ['…']), un ancien document dont la clé
     finit par un antislash (`['d\']`) lève KeyError "d']", et « \\ » d'une ancienne clé est
     réduit à un « \ ». Piste : si la clé désechappée est absente, retenter le texte brut
     (résolveur C sj_resolve_ref_path et tools.from_name). Aussi : encoder_json_path
     (json_path(), rapidjson.cpp ~9670) n'échappe pas encore la clé. (relecteur W7, 29/12)
 
-[A FAIRE - 29/12/2026] Objet cyclique dans un set : RecursionError au dump [DAT-14]
+[FAIT W9 - 29/12/2026] Objet cyclique dans un set : RecursionError au dump [DAT-14]
     `p.me = p` (p hachable) : dumps({p}) lève RecursionError depuis DAT-12 (rien n'est inscrit
     au mémo sous un set). Avant : un $ref vers l'intérieur du set, illisible à la relecture.
     Piste : inscrire au mémo sous un set et lever une erreur claire si un $ref vise cette cible.

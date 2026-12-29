@@ -831,6 +831,10 @@ struct PathTracker {
     // cible de $ref, car un set ne s'indexe pas à la relecture ; les $ref
     // SORTANTS (vers un objet déjà écrit ailleurs) restent permis
     int sousEnsemble = 0;
+    // objets en cours d'écriture sous un set (DAT-14) : rien n'y est inscrit
+    // au mémo, un cycle y bouclait jusqu'au RecursionError ; il lève une
+    // erreur claire (un $ref vers l'intérieur d'un set ne se relit pas)
+    std::vector<PyObject*> ancetresEnsemble;
     // Racine des chemins $ref, VIDE pour « root ». Un maillon d'`append` n'est
     // pas un document : il est écrit à sa place dans une liste, et un doublon
     // interne doit donc se désigner « root[3]['x'] » et non « root['x'] » —
@@ -1694,44 +1698,68 @@ sj_resolve_ref_path(const char* path, Py_ssize_t length, PyObject* root)
                 }
                 q++;
             }
-            if (q + 1 >= end || q[1] != ']')
-                break;
-            std::string desechappee;
-            const char* fin_cle = q;
-            if (echappe) {
-                for (const char* r = start; r < q; r++) {
-                    if (*r == '\\' && r + 1 < q
-                        && (r[1] == '\\' || r[1] == '\''))
-                        r++;
-                    desechappee += *r;
-                }
-                start = desechappee.data();
-                q = start + desechappee.size();
-            }
-            // dict : la clé du chemin peut être le texte ENCODÉ d'une clé
-            // non-str ('2' pour la clé int 2, b'k'...) — décodage d'abord
-            // (une clé int 2 et une clé str '2' coexistantes s'écrivent
-            // '2' et "'2'" : sans cette priorité, ['2'] tomberait sur la
-            // mauvaise), texte brut ensuite
-            if (PyDict_Check(current)) {
-                PyObject* decodee = sj_decode_cle_ref(start, q - start);
-                if (decodee != nullptr) {
-                    next = PyDict_GetItem(current, decodee);  // empruntée
-                    Py_XINCREF(next);
-                    Py_DECREF(decodee);
+            // ancienne grammaire (avant DAT-5) : la clé n'était pas échappée
+            // et le segment se fermait sur le PREMIER « '] » — un ancien
+            // document dont la clé finit par « \ » ou contient « \\ » se
+            // relit par ce texte brut si la lecture échappée ne trouve rien
+            // [DAT-13]
+            const char* brut_fin = start;
+            while (brut_fin < end
+                   && !(*brut_fin == '\'' && brut_fin + 1 < end
+                        && brut_fin[1] == ']'))
+                brut_fin++;
+            auto cherche = [&](const char* k, Py_ssize_t n) -> PyObject* {
+                PyObject* trouve = nullptr;
+                // dict : la clé du chemin peut être le texte ENCODÉ d'une clé
+                // non-str ('2' pour la clé int 2, b'k'...) — décodage d'abord
+                // (une clé int 2 et une clé str '2' coexistantes s'écrivent
+                // '2' et "'2'" : sans cette priorité, ['2'] tomberait sur la
+                // mauvaise), texte brut ensuite
+                if (PyDict_Check(current)) {
+                    PyObject* decodee = sj_decode_cle_ref(k, n);
+                    if (decodee != nullptr) {
+                        trouve = PyDict_GetItem(current, decodee); // empruntée
+                        Py_XINCREF(trouve);
+                        Py_DECREF(decodee);
+                    }
                     if (PyErr_Occurred())
                         PyErr_Clear();
                 }
+                if (trouve == nullptr) {
+                    PyObject* key = PyUnicode_FromStringAndSize(k, n);
+                    if (key == nullptr) {
+                        PyErr_Clear();
+                        return nullptr;
+                    }
+                    trouve = PyObject_GetItem(current, key);     // forte
+                    if (trouve == nullptr)
+                        PyErr_Clear();
+                    Py_DECREF(key);
+                }
+                return trouve;
+            };
+            const char* fin_cle = q;
+            if (q + 1 < end && q[1] == ']') {
+                if (echappe) {
+                    std::string desechappee;
+                    for (const char* r = start; r < q; r++) {
+                        if (*r == '\\' && r + 1 < q
+                            && (r[1] == '\\' || r[1] == '\''))
+                            r++;
+                        desechappee += *r;
+                    }
+                    next = cherche(desechappee.data(),
+                                   (Py_ssize_t) desechappee.size());
+                } else {
+                    next = cherche(start, q - start);
+                }
             }
-            if (next == nullptr) {
-                PyObject* key = PyUnicode_FromStringAndSize(start, q - start);
-                if (key == nullptr)
-                    break;
-                next = PyObject_GetItem(current, key);     // forte
-                if (next == nullptr)
-                    PyErr_Clear();
-                Py_DECREF(key);
+            if (next == nullptr && echappe && brut_fin + 1 < end) {
+                next = cherche(start, brut_fin - start);
+                fin_cle = brut_fin;
             }
+            if (next == nullptr && !(q + 1 < end && q[1] == ']'))
+                break;
             p = fin_cle + 2;
         } else if (*p == '[') {
             const char* start = ++p;
@@ -6944,11 +6972,37 @@ dumps_internal(
     if (!depth_guard.ok)
         return false;
 
-#define RECURSE(v) dumps_internal(writer, v, defaultFn,                 \
-                                  defaultDictFn, defaultListFn,         \
-                                  pathTracker,                          \
-                                  numberMode, datetimeMode, uuidMode,   \
-                                  bytesMode, iterableMode, mappingMode)
+// [DAT-9] la valeur est TENUE le temps de la récursion : elle est le plus
+// souvent empruntée à son conteneur (PyList_GET_ITEM, PyDict_Next), et un
+// default() ou un __reduce__ qui vide ce conteneur la libérerait sous nous
+#define RECURSE(v) ([&](PyObject* sj_tenu) {                            \
+        Py_INCREF(sj_tenu);                                             \
+        bool sj_pousse = false;                                         \
+        if (pathTracker && pathTracker->sousEnsemble                    \
+            && !PyLong_CheckExact(sj_tenu)                              \
+            && !PyUnicode_CheckExact(sj_tenu)                           \
+            && !PyFloat_CheckExact(sj_tenu)) {                          \
+            for (PyObject* sj_a : pathTracker->ancetresEnsemble)        \
+                if (sj_a == sj_tenu) {                                  \
+                    Py_DECREF(sj_tenu);                                 \
+                    PyErr_SetString(PyExc_ValueError,                   \
+                        "cyclic reference inside a set or frozenset "   \
+                        "element: a $ref cannot point into a set");     \
+                    return false;                                       \
+                }                                                       \
+            pathTracker->ancetresEnsemble.push_back(sj_tenu);           \
+            sj_pousse = true;                                           \
+        }                                                               \
+        bool sj_r = dumps_internal(writer, sj_tenu, defaultFn,          \
+                                   defaultDictFn, defaultListFn,        \
+                                   pathTracker,                         \
+                                   numberMode, datetimeMode, uuidMode,  \
+                                   bytesMode, iterableMode, mappingMode); \
+        if (sj_pousse)                                                  \
+            pathTracker->ancetresEnsemble.pop_back();                   \
+        Py_DECREF(sj_tenu);                                             \
+        return sj_r;                                                    \
+    }(v))
 
 #define PATH_PUSH_INDEX(i)                                              \
     if (pathTracker) {                                                  \
@@ -7427,7 +7481,11 @@ dumps_internal(
                 }
             }
         } else {
-            for (Py_ssize_t i = 0; i < size; i++) {
+            // [DAT-9] taille RELUE à chaque tour : un élément dont le
+            // default() vide la liste ferait lire au-delà de sa fin
+            // bornée aussi par la taille d'origine : un default() qui ajoute
+            // à chaque tour ne boucle pas sans fin
+            for (Py_ssize_t i = 0; i < size && i < PyList_GET_SIZE(object); i++) {
                 PyObject* item = PyList_GET_ITEM(object, i);
                 if (PyUnicode_CheckExact(item)) {
                     // raccourci : écrit la chaîne sur place, sans payer
@@ -7934,6 +7992,14 @@ dumps_internal(
                     shape_values[sidx++] = sval;
                 }
                 if (shape_match) {
+                    // [DAT-9] valeurs tenues : un __reduce__ qui vide le dict
+                    // libérerait les SUIVANTES avant leur tour
+                    SjOwnedRefs shape_tenues;
+                    shape_tenues.refs.reserve(dsize);
+                    for (size_t i = 0; i < dsize; i++) {
+                        Py_INCREF(shape_values[i]);
+                        shape_tenues.refs.push_back(shape_values[i]);
+                    }
                     for (size_t i = 0; i < dsize; i++) {
                         writer->RawValue(shape.fragments[i].data(),
                                          shape.fragments[i].size());
@@ -7960,6 +8026,11 @@ dumps_internal(
                         PATH_POP();
                         if (!r)
                             return false;
+                        if ((size_t) PyDict_GET_SIZE(object) != dsize) {
+                            PyErr_SetString(PyExc_RuntimeError,
+                                "dictionary changed size during serialization");
+                            return false;
+                        }
                     }
                     shape_written = true;
                 }
@@ -8076,9 +8147,22 @@ dumps_internal(
                                 && PyList_CheckExact(item)));
                     if (env_compact)
                         writer->PushCompact();
+                    // [DAT-9] la CLÉ aussi est tenue : le segment de chemin
+                    // pointe sur son tampon UTF-8
+                    Py_INCREF(key);
                     PATH_PUSH_KEY(key_str, l);
+                    Py_ssize_t taille_avant = PyDict_GET_SIZE(object);
                     bool r = RECURSE(item);
+                    // [DAT-9] comme l'itération python : un dict qui change de
+                    // taille sous nous rendait des clés en double ou perdues
+                    if (r && PyDict_GET_SIZE(object) != taille_avant) {
+                        PyErr_SetString(PyExc_RuntimeError,
+                                        "dictionary changed size during "
+                                        "serialization");
+                        r = false;
+                    }
                     PATH_POP();
+                    Py_DECREF(key);
                     if (env_compact)
                         writer->PopCompact();
                     Py_LeaveRecursiveCall();
@@ -8121,6 +8205,15 @@ dumps_internal(
                     if (!PyUnicode_IS_ASCII(key))
                         writer->MarkMaybeNonAscii();
                     items.push_back(DictItem(key_str, l, item));
+                    // [DAT-9] tenues jusqu'à l'écriture : une valeur dont le
+                    // default() mute le dict libérerait les SUIVANTES (et le
+                    // tampon UTF-8 de leur clé) avant leur tour
+                    Py_INCREF(item);
+                    coercedKeys.refs.push_back(item);
+                    if (!coercedKey) {
+                        Py_INCREF(key);
+                        coercedKeys.refs.push_back(key);
+                    }
                 } else if (!(mappingMode & MM_SKIP_NON_STRING_KEYS)) {
                     PyErr_SetString(PyExc_TypeError, "keys must be strings");
                     assert(!coercedKey);
@@ -8866,9 +8959,11 @@ dumps_internal(
                                     if (!PyUnicode_IS_ASCII(gs_key))
                                         writer->MarkMaybeNonAscii();
                                     writer->Key(gk, (SizeType) gk_len);
+                                    Py_INCREF(gs_key);   // [DAT-9] segment = son tampon
                                     PATH_PUSH_KEY(gk, gk_len)
                                     wrote_ok = RECURSE(gs_val);
                                     PATH_POP()
+                                    Py_DECREF(gs_key);
                                 }
                             }
                         }
@@ -9036,9 +9131,13 @@ dumps_internal(
                             if (args_compact)
                                 writer->PushCompact();
                             writer->StartArray();
-                            Py_ssize_t nargs = PySequence_Fast_GET_SIZE(args);
+                            // taille relue à chaque tour : args peut être une
+                            // liste qu'un default() vide pendant la récursion [DAT-9]
+                            const Py_ssize_t nargs0 = PySequence_Fast_GET_SIZE(args);
                             for (Py_ssize_t ai = 0;
-                                 ai < nargs && wrote_ok; ai++) {
+                                 ai < nargs0 && ai < PySequence_Fast_GET_SIZE(args)
+                                 && wrote_ok;
+                                 ai++) {
                                 PyObject* arg_item =
                                     PySequence_Fast_GET_ITEM(args, ai);
                                 if (sj_write_scalar_inline(writer, arg_item))
@@ -9160,9 +9259,11 @@ dumps_internal(
                                     if (!PyUnicode_IS_ASCII(state_key))
                                         writer->MarkMaybeNonAscii();
                                     writer->Key(sk, (SizeType) sk_len);
+                                    Py_INCREF(state_key);   // [DAT-9] segment = son tampon
                                     PATH_PUSH_KEY(sk, sk_len)
                                     wrote_ok = RECURSE(state_val);
                                     PATH_POP()
+                                    Py_DECREF(state_key);
                                 }
                             }
                         }
@@ -9329,6 +9430,9 @@ dumps_internal(
                     PyObject* value;
                 };
                 std::vector<FastAttr> attrs;
+                // [DAT-9] clés et valeurs tenues : empruntées au __dict__, un
+                // __reduce__ qui le vide les libérerait avant leur tour
+                SjOwnedRefs attrs_tenus;
                 bool eligible = true;
                 bool all_kept = true;
                 bool already_sorted = true;
@@ -9378,6 +9482,10 @@ dumps_internal(
                                     already_sorted = false;
                             }
                             attrs.push_back({key_str, key_length, value});
+                            Py_INCREF(key);
+                            Py_INCREF(value);
+                            attrs_tenus.refs.push_back(key);
+                            attrs_tenus.refs.push_back(value);
                         }
                     } else {
                         eligible = false;  // __dict__ exotique : chemin Python
@@ -9742,7 +9850,9 @@ encoder_json_path(PyObject* self, PyObject* Py_UNUSED(unused))
             break;
         case PathSegment::KEY:
             out += "['";
-            out.append(segment.str, segment.len);
+            // même échappement que les $ref écrits (DAT-5) : json_path()
+            // rend un chemin que le résolveur relit [DAT-13]
+            sj_chemin_cle(segment.str, segment.len, out);
             out += "']";
             break;
         case PathSegment::ATTR:

@@ -732,3 +732,109 @@ def test_balaye_donne_des_tranches_json_valides(tmp_path):
         donnees = f.read()
     for debut, fin in indexation.lit(chemin)["paths"].values():
         json.loads(donnees[debut:fin])
+
+
+def test_index_perime_a_taille_egale_crie(tmp_path):
+    # DAT-8 : document réécrit SANS son index, à taille égale (deux clés
+    # échangées) : root['b'] tombait encore sur un conteneur, celui de 'a',
+    # rendu sans erreur. La clé relue devant la tranche le dénonce
+    chemin = str(tmp_path / "perime.json")
+    objet = {"aaaa": list(range(200)), "bbbb": list(range(200, 400))}
+    serializejson.dump(objet, chemin, index="sidecar", index_threshold=10)
+    serializejson.wait_writes()
+    assert serializejson.load(chemin, path="root['bbbb']") == objet["bbbb"]
+    with open(chemin, "rb") as f:
+        texte = f.read()
+    neuf = (texte.replace(b'"aaaa"', b'"XXXX"').replace(b'"bbbb"', b'"aaaa"')
+            .replace(b'"XXXX"', b'"bbbb"'))
+    assert len(neuf) == len(texte)
+    with open(chemin, "wb") as f:
+        f.write(neuf)
+    with pytest.raises(indexation.IndexDecale):
+        serializejson.load(chemin, path="root['bbbb']")
+
+
+@pytest.mark.parametrize("cle", ["a\\", "a\\\\b", "x']y", "é\u2603", 'gu"il', "a,\"b"])
+def test_index_cles_echappees_restent_fraiches(tmp_path, cle):
+    # la vérification de DAT-8 relit la clé écrite : aucune graphie de clé
+    # ne doit faire déclarer périmé un index frais
+    chemin = str(tmp_path / "cles.json")
+    objet = {cle: {"in": list(range(100))}, "z": [list(range(50)), list(range(60))]}
+    serializejson.dump(objet, chemin, index="sidecar", index_threshold=10)
+    serializejson.wait_writes()
+    chemin_obj = "root['%s']" % indexation.chemin_cle(cle)
+    assert serializejson.load(chemin, path=chemin_obj) == objet[cle]
+    assert serializejson.load(chemin, path=chemin_obj + "['in']") == objet[cle]["in"]
+    assert serializejson.load(chemin, path="root['z'][1]") == objet["z"][1]
+
+
+def test_index_attribut_a_point_reste_frais(tmp_path):
+    # [DAT-8] root.a.b désigne l'attribut « a.b » : pas de faux rejet
+    import types
+    n = types.SimpleNamespace()
+    setattr(n, "a.b", list(range(100)))
+    f = str(tmp_path / "pt.json")
+    serializejson.dump(n, f, index="sidecar", index_threshold=10)
+    serializejson._attend_ecritures()
+    assert serializejson.load(f, path="root.a.b") == list(range(100))
+
+
+def test_index_profond_indente_reste_frais(tmp_path):
+    # [DAT-8] indentation plus large que la fenêtre de relecture : pas de faux rejet
+    obj = list(range(50))
+    for _ in range(80):
+        obj = {"k": obj}
+    f = str(tmp_path / "profond.json")
+    serializejson.dump(obj, f, indent="    ", index="sidecar", index_threshold=10)
+    serializejson._attend_ecritures()
+    assert serializejson.load(f, path="root" + "['k']" * 80) == list(range(50))
+
+
+@pytest.mark.parametrize("texte", [
+    '{"a": /* c */ [1,2,3,4,5,6,7,8,9]}',
+    '{"a": [1,2,3,4,5,6,7,8,9] // c\n}',
+])
+def test_index_document_commente_reste_frais(tmp_path, texte):
+    # [DAT-8] un commentaire json autour de la valeur : pas de faux rejet
+    f = str(tmp_path / "c.json")
+    with open(f, "w") as fichier:
+        fichier.write(texte)
+    indexation.construit(f, "sidecar", 10)
+    assert serializejson.load(f, path="root['a']") == list(range(1, 10))
+
+
+def test_index_attribut_a_crochet_reste_frais(tmp_path):
+    # [DAT-8] root.a[0] peut désigner l'attribut « a[0] »
+    import types
+    o = types.SimpleNamespace()
+    setattr(o, "a[0]", list(range(50)))
+    f = str(tmp_path / "cr.json")
+    serializejson.dump(o, f, index="sidecar", index_threshold=10)
+    serializejson._attend_ecritures()
+    assert serializejson.load(f, path="root.a[0]") == list(range(50))
+
+
+def test_index_cle_a_saut_de_ligne(tmp_path):
+    # [DAT-8] _SEGMENT coupait une clé à saut de ligne : rendait un AUTRE objet
+    f = str(tmp_path / "nl.json")
+    serializejson.dump({"a\nb": {"in": list(range(1, 8))}, "in": [9] * 8}, f,
+                       index="sidecar", index_threshold=10)
+    serializejson._attend_ecritures()
+    assert serializejson.load(f, path="root['a\nb']['in']") == list(range(1, 8))
+
+
+def test_index_cles_a_barre_echangees_crie(tmp_path):
+    # [DAT-8] un « / » devant la tranche ne vaut pas commentaire
+    chemin = str(tmp_path / "barre.json")
+    objet = {"a/aa": list(range(200)), "b/bb": list(range(200, 400)), "v": "x/y"}
+    serializejson.dump(objet, chemin, index="sidecar", index_threshold=10)
+    serializejson.wait_writes()
+    with open(chemin, "rb") as f:
+        texte = f.read()
+    neuf = (texte.replace(b'"a/aa"', b'"XXXX"').replace(b'"b/bb"', b'"a/aa"')
+            .replace(b'"XXXX"', b'"b/bb"'))
+    assert len(neuf) == len(texte) and neuf != texte
+    with open(chemin, "wb") as f:
+        f.write(neuf)
+    with pytest.raises(indexation.IndexDecale):
+        serializejson.load(chemin, path="root['b/bb']")
