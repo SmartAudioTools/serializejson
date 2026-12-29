@@ -32,7 +32,7 @@ urgence avec les items par ordre décroissant d'urgence ».
     7724-7730 ; rj.dumps(..., MM_COERCE_KEYS_TO_STRINGS|MM_SORT_KEYS) -> {"2":1,"2":2,"2":3}.
     serializejson passe MM_ONLY_DICTS : non atteint par l'API publique.
 
-[A FAIRE - 27/12/2026] dump vers un chemin tronque le fichier avant de sérialiser [DAT-11]
+[FAIT W11 - 29/12/2026 sha au commit suivant] dump vers un chemin tronque le fichier avant de sérialiser [DAT-11]
     Une erreur de sérialisation détruit l'original (aussi _ouvre_chiffre 1282). Écrire à côté puis renommer.
     29/12 (W7) : écriture à côté + renommage essayée puis RETIRÉE avant commit (relecteur) :
     deux dumps en vol vers le même chemin -> l'ancien, renommé en dernier, écrase le nouveau
@@ -60,3 +60,21 @@ urgence avec les items par ordre décroissant d'urgence ».
     réduit à « [\n\t » (les maillons dorment dans le tampon C, rien ne le vide à la destruction) ; avec
     e.close() le fichier est juste. Piste : vider et fermer dans un finaliseur (weakref.finalize), ou
     documenter close() obligatoire. Préexistant (constaté avant tout correctif du rang 8).
+
+[A FAIRE - 29/12/2026] dotdict avec une clé "__class__" se relit en autre chose [DAT-16]
+    W11 29/12 (relevé par le sous-agent DOC-4, reproduit) : dumps(dotdict({"__class__": "set"})) écrit la clé sans
+    l'échapper (`_dict_from_instance` fait `return dict(inst)`) et loads rend set(). Un dict ordinaire est échappé.
+
+[A FAIRE - 29/12/2026] Suites de la relecture DAT-11 [DAT-17]
+    W11 29/12 (relecture du Superviseur) : (1) dump chiffré : le sidecar en clair est supprimé AVANT le chiffrement —
+    un échec laisse le document intact mais sans index ; le retirer après le renommage. (2) Cible d'un autre
+    utilisateur dans un dossier sticky (/tmp) : rename EPERM là où l'écriture en place marchait. (3) `_chiffres_en_vol`
+    compare la chaîne brute du chemin, pas son realpath.
+
+[A FAIRE - 29/12/2026] Index sidecar de deux dumps en vol vers le même chemin : rangements non ordonnés [DAT-18]
+    W11 29/12 : deux Encoder.dump successifs vers un même chemin, wait_writes(), puis indexation.lit : sur 300
+    couples, 6 fois l'index n'est pas celui du dernier document (dont 2 fois absent). Le renommage du json est
+    ordonné (DAT-11), le rangement du sidecar (fil à part, WriterThread(-1).rangeApres) ne l'est pas : celui du
+    premier dump peut passer après celui du second. Reproduction : 300 couples gros document puis petit indexable.
+    Piste : chaîner le rangement au renommage du même écrivain, ou dater l'index (taille + mtime du json) et
+    refuser de ranger un index périmé.

@@ -19,6 +19,7 @@
 #include "rapidjson.h"
 #include "serializejson.h"     // base 64 et pointeurs blosc2 du rangement
 #include <Python.h>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
@@ -981,8 +982,14 @@ inline bool sj_index_fichier_range(const char* chemin, const char* sidecar,
             // le renommage ne remplace rien d'autrui)
             std::string temp(sidecar);
 #ifndef _WIN32
+            // pid ET compteur : deux rangements du même processus (deux dumps
+            // vers un même chemin encore en vol) se volaient le temporaire,
+            // et l'un d'eux échouait ENOENT au renommage
+            static std::atomic<unsigned long> sj_index_temp_n{0};
             temp += ".tmp";
             temp += std::to_string((long long) getpid());
+            temp += ".";
+            temp += std::to_string(sj_index_temp_n.fetch_add(1));
 #endif
             FILE* fs = fopen(temp.c_str(), "wb");
             if (fs == nullptr)

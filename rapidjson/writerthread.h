@@ -41,6 +41,7 @@
 #include <deque>
 #include <functional>
 #include <mutex>
+#include <string>
 #include <sys/types.h>
 #include <thread>
 #if defined(__SSE2__)
@@ -49,9 +50,14 @@
 
 #ifdef _WIN32
 #include <io.h>
+#ifndef NOMINMAX
+#define NOMINMAX  // la macro max de windows.h casse std::max
+#endif
+#include <windows.h>
 #else
 #include <fcntl.h>
 #include <sys/statvfs.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -296,6 +302,26 @@ public:
         apres = std::move(tache);
     }
 
+    // DAT-11 : le descripteur écrit dans `voisin_`, qui sera renommé sur
+    // `cible_` le dernier octet posé (voir boucle). À donner avant de lâcher
+    // l'écrivain ; le fil seul lit ces chemins ensuite.
+    // `durable_` : fdatasync du voisin avant le renommage (intact même sur
+    // coupure de courant), sinon le renommage seul (intact sur erreur)
+    void remplaceApres(const std::string& voisin_, const std::string& cible_,
+                       bool durable_) {
+        std::unique_lock<std::mutex> verrou(m);
+        voisin = voisin_;
+        cible = cible_;
+        durable = durable_;
+    }
+
+    // La sérialisation a échoué : le document déposé est incomplet, le voisin
+    // sera jeté au lieu d'être renommé.
+    void abandonne() {
+        std::unique_lock<std::mutex> verrou(m);
+        abandon = true;
+    }
+
     // Prend possession du bloc : il sera libéré par le thread, une fois écrit.
     // `Base64` le fait ENCODER par le thread au moment de l'écrire, plutôt que
     // par la sérialisation qui le dépose — et c'est alors la trame compressée,
@@ -414,6 +440,11 @@ public:
                 return;              // déjà raté : la place n'y changera rien
             restant = octets;        // ce qui n'est pas encore sur le disque
         }
+        // tube, socket, périphérique : ni place à compter ni à réserver (le
+        // pipefs annonce f_bavail = 0, d'où un faux ENOSPC sur /dev/fd/N)
+        struct stat st;
+        if (fstat(fd, &st) == 0 && !S_ISREG(st.st_mode))
+            return;
         struct statvfs fs;
         if (fstatvfs(fd, &fs) == 0) {
             size_t libre = (size_t) fs.f_bavail * (size_t) fs.f_frsize;
@@ -435,7 +466,8 @@ public:
         // contrôle ci-dessus reste alors la seule garantie.
         if (pousses != 0 && fallocate(fd, 0, debut, (off_t) pousses) != 0
                 && errno != EOPNOTSUPP && errno != ENOSYS
-                && errno != EINVAL && errno != ESPIPE)
+                && errno != EINVAL && errno != ESPIPE
+                && errno != ENODEV)
             // « ne sait pas réserver » n'est pas un refus : seul un vrai refus
             // (plus de place, quota, taille maximale de fichier) en est un
             manque(errno);
@@ -570,6 +602,46 @@ private:
             err = raison;
     }
 
+    // DAT-11 : le voisin sur le disque avant de prendre la place de la cible
+    // — sans quoi une coupure peut laisser, sous le nom final, un fichier
+    // renommé mais vide. Un descripteur qui ne sait pas se synchroniser
+    // (EINVAL, ENOTSUP) n'est pas un refus.
+    int synchronise() {
+#ifdef _WIN32
+        if (_commit(fd) != 0)
+            return errno;
+#else
+#if defined(__APPLE__)
+        int r = fsync(fd);
+#else
+        int r = fdatasync(fd);
+#endif
+        if (r != 0 && errno != EINVAL && errno != ENOTSUP)
+            return errno;
+#endif
+        return 0;
+    }
+
+    static int renomme(const char* de, const char* vers) {
+#ifdef _WIN32
+        // rename() refuse une cible existante sous Windows
+        if (!MoveFileExA(de, vers, MOVEFILE_REPLACE_EXISTING
+                                   | MOVEFILE_WRITE_THROUGH))
+            return EACCES;
+        return 0;
+#else
+        return rename(de, vers) == 0 ? 0 : errno;
+#endif
+    }
+
+    static void efface(const char* chemin) {
+#ifdef _WIN32
+        _unlink(chemin);
+#else
+        unlink(chemin);
+#endif
+    }
+
     // Calculé une fois : la mémoire totale ne bouge pas.
     static size_t plancher() {
         static const size_t valeur = std::max(meminfo("MemTotal:") / 20,
@@ -656,6 +728,29 @@ private:
                     err = rate;
             }
             aVide.notify_all();          // le frein attend cette descente
+        }
+        // DAT-11 : le document est parti dans un voisin du même dossier ; il ne
+        // remplace la cible qu'entier ET sur le disque (fdatasync avant
+        // rename), et AVANT la tâche de fin — l'index se range sur le nom
+        // final. Écriture ratée ou dump abandonné : le voisin est jeté, la
+        // cible n'a jamais été touchée.
+        if (!voisin.empty()) {
+            bool jette;
+            {
+                std::unique_lock<std::mutex> verrou(m);
+                jette = abandon || err != 0;
+            }
+            if (!jette) {
+                int rate = durable ? synchronise() : 0;
+                if (rate == 0)
+                    rate = renomme(voisin.c_str(), cible.c_str());
+                if (rate != 0) {
+                    manque(rate);
+                    jette = true;
+                }
+            }
+            if (jette)
+                efface(voisin.c_str());
         }
         std::function<int()> tache;
         {
@@ -977,6 +1072,10 @@ private:
     blosc2_context* cctx = nullptr;
     SjCctxKey cctxCle;
     std::function<int()> apres;          // à faire le dernier octet posé, sous m
+    std::string voisin;                  // DAT-11 : fichier écrit, à renommer
+    std::string cible;                   //          sur celui-ci (sous m)
+    bool abandon = false;                // sérialisation ratée, sous m
+    bool durable = false;                // fdatasync avant rename, sous m
     mutable std::mutex m;
     std::condition_variable aBloc;       // un bloc à écrire
     std::condition_variable aVide;       // la file s'est allégée

@@ -198,6 +198,8 @@ import gc
 import copyreg
 import atexit
 import errno
+import itertools
+import stat
 from copyreg import dispatch_table
 from collections import deque, Counter, OrderedDict, defaultdict
 from base64 import b64decode, b64encode
@@ -794,6 +796,23 @@ class Encoder(rapidjson.Encoder):
             - "blocking" : `dump` returns only once everything is on the disk,
               as it did before.
 
+        durable (bool):
+            A dump of the whole document to a path is written next to the
+            target (`.<name>.<pid>.<n>.sj-tmp`, same folder) and renamed onto
+            it once complete : the original stays intact if serialization,
+            encryption or writing fails, or if the process dies (a killed
+            process may then leave its `.sj-tmp` behind). With `durable=False`
+            (default) nothing more is promised : after a power loss the target
+            may be empty. With `durable=True` the data is flushed to the disk
+            (fdatasync) before the rename, so the target is the old or the new
+            document even after a power loss ; it costs a disk flush per dump.
+            Whatever `durable`, a dump to a path whose previous dump is still
+            in flight waits for that one to be renamed first (with
+            `durable=True`, for its flush too).
+            Appends, FIFOs and devices are written in place. A folder where
+            the neighbour cannot be created (read-only folder, writable
+            target) falls back to writing in place, without this guarantee.
+
         ensure_ascii:
             Whether non-ascii str are dumped with escaped unicode or utf-8.
 
@@ -1078,6 +1097,7 @@ class Encoder(rapidjson.Encoder):
         remove_default_values=False,
         chunk_size=65536,
         disk_write_mode="fast_release",
+        durable=False,
         ensure_ascii=False,
         indent="\t",
         single_line_init=True,
@@ -1170,6 +1190,7 @@ class Encoder(rapidjson.Encoder):
         if disk_write_mode not in ("fast_release", "blocking"):
             raise ValueError('disk_write_mode must be "fast_release" or "blocking"')
         self.disk_write_mode = disk_write_mode
+        self.durable = bool(durable)
         bytes_compression_level = None  # niveau non précisé : voir plus bas
         profils_cible = None
         if bytes_compression is not None:
@@ -1332,25 +1353,59 @@ class Encoder(rapidjson.Encoder):
         if file is None:
             file = self.file
         self._append_reset()
-        if isinstance(file, str):
-            self.fp = _ouvre_chiffre(file)  # même garde qu'un dump chiffré
-        else:
+        if not isinstance(file, str):
             self.fp = file
+            self._dump_dans(obj, file, None, close)
+            return
+        # DAT-11 : écrit dans un voisin, renommé sur la cible le document
+        # entier sur le disque — une erreur de sérialisation laisse
+        # l'original intact. Le verrou du chemin tient jusqu'à ce que
+        # l'écrivain ait pris le voisin : un second dump vers ce chemin le
+        # trouve alors sur le disque et attend son renommage
+        with _verrou_chemin(file):
+            self.fp, voisin = _ouvre_chiffre(file)  # même garde que chiffré
+            # ouvert par nous : clear() le fermera (son nom est le voisin)
+            self._fp_a_nous = self.fp
+            # ni FIFO ni périphérique n'ont d'index (DAT-11 f)
+            self._dump_dans(obj, file, voisin or None, close,
+                            hors_index=voisin is False)
+
+    def _dump_dans(self, obj, file, voisin, close, hors_index=False):
         fd = _descripteur(self.fp)
         # où ira l'index, calculé AVANT d'écrire : donnée à l'écrivain, cette
         # destination lui suffit à le ranger lui-même son dernier octet posé,
         # et dump rend la main sans avoir composé, dégonflé ni écrit le bloc
-        ou = self._ou_ranger_index(file) if fd is not None else None
-        self.__call__(obj, fp=self.fp, chunk_size=self.chunk_size,
-                      fd=fd,
-                      blocking_write=self.disk_write_mode == "blocking",
-                      index_threshold=(self.index_threshold if self.index
-                                       else 0),
-                      index_range=ou)
+        ou = (self._ou_ranger_index(file)
+              if fd is not None and not hors_index else None)
+        try:
+            self.__call__(obj, fp=self.fp, chunk_size=self.chunk_size,
+                          fd=fd,
+                          blocking_write=self.disk_write_mode == "blocking",
+                          index_threshold=(self.index_threshold if self.index
+                                           else 0),
+                          index_range=ou,
+                          replace=(voisin + (self.durable,)
+                                   if voisin and fd is not None else None))
+            if voisin is not None and fd is None:
+                # sans fil d'écriture (flux python) : le renommage se fait ici
+                _pose_voisin(self.fp, voisin, self.durable)
+        except BaseException:
+            if voisin is not None:
+                # disque plein : close() revide le tampon et relève la même
+                # erreur — le voisin doit être jeté quand même
+                try:
+                    self.fp.close()
+                except OSError:
+                    pass
+                del self.fp
+                # nom unique : le jeter ici ne touche que ce dump (l'écrivain,
+                # s'il l'a pris, le trouve absent et n'en fait rien)
+                _jette_voisin(voisin)
+            raise
         if close:
             self.fp.close()
             del self.fp
-        if ou is None:
+        if ou is None and not hors_index:
             self._index_apres_ecriture(file)
 
     def _ou_ranger_index(self, file):
@@ -1507,9 +1562,11 @@ class Encoder(rapidjson.Encoder):
         if isinstance(file, str):
             # le fp ouvert sur ce chemin par un append précédent est le nôtre :
             # le fermer, sinon il fuit jusqu'au ramasse-miettes [API-4]
-            if ancien is not None and getattr(ancien, "name", None) == file:
+            if ancien is not None and (
+                    ancien is getattr(self, "_fp_a_nous", None)
+                    or getattr(ancien, "name", None) == file):
                 ancien.close()
-            self.fp = open(file, "wb+")
+            self.fp = self._fp_a_nous = open(file, "wb+")
         else:
             fp = file if file is not None else ancien
             if fp is None:
@@ -1566,6 +1623,8 @@ class Encoder(rapidjson.Encoder):
             fp, vide = _open_for_append(self.fp if ouvert else file,
                                         self.indent, queue=not ouvert)
             self.fp = fp
+            if not ouvert and isinstance(file, (str, bytes, os.PathLike)):
+                self._fp_a_nous = fp
             if not suite:
                 self._append_pour = file
                 self._append_chemin = self._chemin_index(file) or \
@@ -3749,18 +3808,20 @@ class _EncodeurChiffre:
             # un dump en clair vers ce chemin peut être encore en vol dans
             # le fil d'écriture, index compris : il finirait APRÈS nous
             rapidjson.wait_writes()
-            fp = _ouvre_chiffre(file)
-            # l'index d'un document en clair précédent décrirait sa structure
-            sidecar = indexation.chemin_sidecar(file)
-            if os.path.exists(sidecar):
-                os.remove(sidecar)
-            args = (clair, self.encryption_key, self.encryption_in_base64, fp)
-            if self.disk_write_mode == "blocking":
-                _ecrit_chiffre(*args)
-            else:
-                # comme en clair, dump rend la main sans attendre le disque :
-                # chiffrement ET écriture partent au fil des dumps chiffrés
-                _differe_chiffre(args, file)
+            with _verrou_chemin(file):
+                fp, voisin = _ouvre_chiffre(file)
+                # l'index d'un document en clair précédent décrirait sa structure
+                sidecar = indexation.chemin_sidecar(file)
+                if os.path.exists(sidecar):
+                    os.remove(sidecar)
+                args = (clair, self.encryption_key, self.encryption_in_base64, fp,
+                        voisin or None, self.durable)
+                if self.disk_write_mode == "blocking":
+                    _ecrit_chiffre(*args)
+                else:
+                    # comme en clair, dump rend la main sans attendre le disque :
+                    # chiffrement ET écriture partent au fil des dumps chiffrés
+                    _differe_chiffre(args, file)
             return
         texte = isinstance(file, io.TextIOBase)
         file.write(self._chiffre(obj, True, not texte))
@@ -3795,17 +3856,174 @@ def _en_forme(clair, cle, base64, return_bytes):
     return sortie.encode("ascii") if base64 and return_bytes else sortie
 
 
-def _ecrit_chiffre(clair, cle, base64, fp):
-    with fp:
+def _ecrit_chiffre(clair, cle, base64, fp, voisin=None, durable=False):
+    try:
         fp.write(_en_forme(clair, cle, base64, True))
+        if voisin is not None:
+            _pose_voisin(fp, voisin, durable)
+    except BaseException:
+        try:
+            fp.close()  # disque plein : relève la même erreur
+        except OSError:
+            pass
+        if voisin is not None:
+            _jette_voisin(voisin)
+        raise
+    fp.close()
+
+
+# DAT-11 : un verrou par chemin réel, tenu de l'ouverture du voisin jusqu'à
+# ce que son écrivain l'ait pris (rendu dès que plus personne ne l'attend)
+_verrous_chemins = {}
+_verrou_verrous = threading.Lock()
+
+
+class _verrou_chemin:
+    __slots__ = ("cle", "verrou")
+
+    def __init__(self, file):
+        self.cle = os.path.realpath(file)
+
+    def __enter__(self):
+        with _verrou_verrous:
+            entree = _verrous_chemins.get(self.cle)
+            if entree is None:
+                entree = _verrous_chemins[self.cle] = [threading.RLock(), 0]
+            entree[1] += 1
+        self.verrou = entree[0]
+        self.verrou.acquire()
+
+    def __exit__(self, *exc):
+        self.verrou.release()
+        with _verrou_verrous:
+            entree = _verrous_chemins[self.cle]
+            entree[1] -= 1
+            if entree[1] == 0:
+                del _verrous_chemins[self.cle]
+
+
+_numeros_voisins = itertools.count()
+# dernier voisin ouvert par ce processus pour chaque cible (chemin réel)
+_derniers_voisins = {}
+
+
+def _nom_voisin(nom):
+    # « .<nom>.<pid>.<n>.sj-tmp » : UNIQUE, jamais celui d'un autre dump ou
+    # d'un autre processus (un nom fixe laissait un dump effacer le voisin
+    # d'un autre encore en vol, puis renommer un fichier incomplet). Au-delà
+    # de NAME_MAX (255 octets), un nom court tiré du nom de la cible
+    suffixe = ".%d.%d.sj-tmp" % (os.getpid(), next(_numeros_voisins))
+    voisin = "." + nom + suffixe
+    if len(os.fsencode(voisin)) > 255:
+        import hashlib
+        voisin = (".sj-" + hashlib.sha1(os.fsencode(nom)).hexdigest()[:20]
+                  + suffixe)
+    return voisin
+
+
+def _apres_fork_enfant():
+    # 3 : un verrou tenu par un fil du parent ne serait jamais rendu ici
+    global _verrou_verrous
+    _verrou_verrous = threading.Lock()
+    _verrous_chemins.clear()
+    _derniers_voisins.clear()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_apres_fork_enfant)
 
 
 def _ouvre_chiffre(file):
+    """Ouvre de quoi écrire le document entier destiné au chemin `file`.
+
+    Rend (fp, voisin) : voisin vaut (chemin du voisin, cible) quand fp écrit
+    un voisin à renommer sur la cible (DAT-11), None quand fp écrit la cible
+    elle-même (fichier ordinaire dans un dossier où l'on ne peut pas créer),
+    False quand la cible n'est pas un fichier ordinaire (FIFO, périphérique :
+    écrite directement, sans index). L'appelant tient _verrou_chemin(file).
+    """
     # un dump chiffré vers ce même chemin encore en vol écrit dans le fichier
-    # que l'on va tronquer : il se pose d'abord
+    # que l'on va remplacer : il se pose d'abord
     if _chiffres_en_vol and any(c == file for c, _ in list(_chiffres_en_vol)):
         _attend_chiffres()
-    return open(file, "wb")
+    if (file.startswith("/dev/") or file.endswith(os.sep)
+            or (os.altsep and file.endswith(os.altsep))):
+        # /dev/stdout, /dev/fd/N : le chemin réel d'un tube est
+        # /proc/PID/fd/pipe:[N], où rien ne se crée, et renommer sur un
+        # stdout redirigé remplacerait son inode ; « a.json/ » : realpath
+        # avale le séparateur. Écrits en place, sans index, comme avant
+        return open(file, "wb"), False
+    cible = os.path.realpath(file)
+    try:
+        st = os.stat(cible)
+    except FileNotFoundError:
+        st = None
+    if st is not None:
+        if stat.S_ISDIR(st.st_mode):
+            raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR),
+                                    file)
+        if not stat.S_ISREG(st.st_mode):
+            return open(file, "wb"), False
+        # le renommage passerait outre un fichier en lecture seule
+        if not os.access(cible, os.W_OK):
+            raise PermissionError(errno.EACCES, os.strerror(errno.EACCES),
+                                  file)
+    dossier, nom = os.path.split(cible)
+    voisin = os.path.join(dossier, _nom_voisin(nom))
+    precedent = _derniers_voisins.get(cible)
+    if precedent is not None and os.path.lexists(precedent):
+        # un dump de ce processus vers ce chemin est encore en vol : il se
+        # pose d'abord, pour que le dernier dump soit le dernier renommé
+        _attend_ecritures()
+    try:
+        fp = open(voisin, "xb")
+    except FileExistsError:
+        raise
+    except OSError as e:
+        if st is not None and not isinstance(e, PermissionError):
+            raise
+        # dossier où l'on ne peut pas créer (cible inscriptible), ou cible
+        # absente là où le voisin échoue : écrite en place, comme avant (sans
+        # la garde DAT-11) ; l'erreur naturelle remonte s'il y en a une
+        return open(file, "wb"), None
+    if len(_derniers_voisins) >= 256:
+        # une entrée par chemin distinct : ne garder que les voisins en vol
+        for c, v in list(_derniers_voisins.items()):
+            if not os.path.lexists(v):
+                del _derniers_voisins[c]
+    _derniers_voisins[cible] = voisin
+    if st is not None:
+        try:
+            os.chmod(voisin, stat.S_IMODE(st.st_mode))
+        except OSError:
+            pass
+        if hasattr(os, "geteuid") and st.st_uid != os.geteuid():
+            # root réécrivant le fichier d'un autre : il le lui laisse
+            try:
+                os.chown(voisin, st.st_uid, st.st_gid)
+            except OSError:
+                pass
+    return fp, (voisin, cible)
+
+
+def _pose_voisin(fp, voisin, synchronise):
+    # renommage fait par python (voie chiffrée, flux sans descripteur)
+    fp.flush()
+    if synchronise:
+        # durable : un échec du vidage remonte, l'original reste en place
+        try:
+            getattr(os, "fdatasync", os.fsync)(fp.fileno())
+        except OSError as e:
+            if e.errno not in (errno.EINVAL, errno.ENOTSUP):
+                raise
+    os.replace(*voisin)
+
+
+def _jette_voisin(voisin):
+    try:
+        os.unlink(voisin[0])
+    except OSError:
+        pass
 
 
 def _differe_chiffre(args, file):

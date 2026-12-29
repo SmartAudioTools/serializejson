@@ -10889,6 +10889,8 @@ do_fd_encode(PyObject* value, int fd, size_t chunkSize, bool bloquant,
              PyObject* defaultDictFn, PyObject* defaultListFn,
              PathTracker* pathTracker,
              const SjIndexRangement* indexOu, const SjAppend* app,
+             const std::pair<std::string, std::string>* remplace,
+             bool remplaceDurable,
              bool ensureAscii, unsigned writeMode, char indentChar,
              unsigned indentCount, unsigned numberMode, unsigned datetimeMode,
              unsigned uuidMode, unsigned bytesMode, unsigned iterableMode,
@@ -10926,6 +10928,11 @@ do_fd_encode(PyObject* value, int fd, size_t chunkSize, bool bloquant,
                 return PyErr_SetFromErrno(PyExc_OSError);
         }
         ecrivain = new WriterThread(fdEcrivain);
+        // DAT-11 : le descripteur est celui d'un voisin de la cible, que
+        // l'écrivain renommera sur elle une fois tout posé (jamais un append)
+        if (remplace != nullptr && !persistant)
+            ecrivain->remplaceApres(remplace->first, remplace->second,
+                                   remplaceDurable);
         flux = new FdWriteStream(chunkSize, ecrivain);
         if (persistant) {
             *app->ecrivain = ecrivain;
@@ -11053,6 +11060,9 @@ do_fd_encode(PyObject* value, int fd, size_t chunkSize, bool bloquant,
         }
         return result;
     }
+    // document incomplet : son voisin est jeté au lieu de remplacer la cible
+    if (result == nullptr || erreur != 0)
+        ecrivain->abandonne();
     if (bloquant) {
         ecrivain->attends();
         // termine() joint le thread, et c'est LÀ que l'index se range :
@@ -11148,6 +11158,7 @@ encoder_call_corps(PyObject* self, PyObject* args, PyObject* kwargs)
         "index_threshold",
         "index_range",
         "append",
+        "replace",
         nullptr
     };
     PyObject* value;
@@ -11163,13 +11174,15 @@ encoder_call_corps(PyObject* self, PyObject* args, PyObject* kwargs)
     PyObject* indexRangeObj = nullptr;
     // maillon d'une liste ouverte, plutôt que document entier (voir SjAppend)
     PyObject* appendObj = nullptr;
+    // voisin à renommer sur la cible, dump vers un chemin (DAT-11)
+    PyObject* remplaceObj = nullptr;
     size_t chunkSize = 65536;
     PyObject* defaultFn = nullptr;
     PyObject* defaultDictFn = nullptr;
     PyObject* defaultListFn = nullptr;
     PyObject* result;
 
-    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "O|OO$OOOpnOO",
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "O|OO$OOOpnOOO",
                                      (char**) kwlist,
                                      &value,
                                      &fp,
@@ -11180,8 +11193,31 @@ encoder_call_corps(PyObject* self, PyObject* args, PyObject* kwargs)
                                      &bloquant,
                                      &indexSeuil,
                                      &indexRangeObj,
-                                     &appendObj))
+                                     &appendObj,
+                                     &remplaceObj))
         return nullptr;
+
+    // DAT-11 : (voisin, cible) — le fd écrit le voisin, renommé sur la cible
+    // par l'écrivain une fois le document entier sur le disque
+    std::pair<std::string, std::string> remplace;
+    const std::pair<std::string, std::string>* remplaceOu = nullptr;
+    int remplaceDurable = 0;
+    if (remplaceObj != nullptr && remplaceObj != Py_None) {
+        PyObject* voisin = nullptr;
+        PyObject* cible = nullptr;
+        if (!PyArg_ParseTuple(remplaceObj, "O&O&|p:replace",
+                              PyUnicode_FSConverter, &voisin,
+                              PyUnicode_FSConverter, &cible,
+                              &remplaceDurable))
+            return nullptr;
+        remplace.first.assign(PyBytes_AS_STRING(voisin),
+                              (size_t) PyBytes_GET_SIZE(voisin));
+        remplace.second.assign(PyBytes_AS_STRING(cible),
+                               (size_t) PyBytes_GET_SIZE(cible));
+        Py_DECREF(voisin);
+        Py_DECREF(cible);
+        remplaceOu = &remplace;
+    }
 
     SjIndexRangement indexRange;
     const SjIndexRangement* indexOu = nullptr;
@@ -11403,7 +11439,7 @@ encoder_call_corps(PyObject* self, PyObject* args, PyObject* kwargs)
         if (fd >= 0)
             result = do_fd_encode(value, fd, chunkSize, bloquant, defaultFn,
                                   defaultDictFn, defaultListFn, &pathTracker,
-                                  indexOu, appendOu,
+                                  indexOu, appendOu, remplaceOu, remplaceDurable != 0,
                                   e->ensureAscii,
                                   e->writeMode, e->indentChar, e->indentCount,
                                   e->numberMode, e->datetimeMode, e->uuidMode,

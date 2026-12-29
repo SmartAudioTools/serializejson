@@ -8,7 +8,11 @@ urgence avec les items par ordre décroissant d'urgence ».
 [FAIT W10 29/12/2026, tests/test_non_regression_bloquants.py] (ouvert le 27/12/2026) Tests de non-régression des bloquants (json hostile, aller-retours de bytes, numpy muté…) [PUB-2]
     La suite (424 verts ×3) ne voit aucun des sept bloquants. Les écrire rouges, avec SEC/CRA/DAT.
 
-[FAIT - 29/12/2026, W5 → Notes/DONE/2026-12-29 - Construction et proprete du depot.md] [A FAIRE - 27/12/2026] Les tests réécrivent des fichiers suivis de tests/serialized à chaque run [PUB-6]
+[FAIT - 29/12/2026, W5 → Notes/DONE/2026-12-29 - Construction et proprete du depot.md] Les tests réécrivent des fichiers suivis de tests/serialized à chaque run [PUB-6]
     + .dumps_times.json / .loads_times.json non suivis. Écrire ailleurs (tmp_path) ou ignorer.
 
 
+
+[A FAIRE - 29/12/2026] Dump atomique sous Windows [PUB-8]
+    W11 29/12 (relecture DAT-11) : renommage pendant que le descripteur est ouvert sans FILE_SHARE_DELETE, et
+    MoveFileExA reçoit des octets UTF-8 → MoveFileExW + ouverture partagée. À traiter quand une roue Windows existera.
