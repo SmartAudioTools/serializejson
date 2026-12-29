@@ -16,6 +16,6 @@ urgence avec les items par ordre décroissant d'urgence ».
     rapidjson/consolide_nuit.sh, _smartframework/files et serialize, 26 Notes/*.rtf. tests/objects/*.py sans
     référence par nom : vérifier le chargement dynamique avant tout retrait.
 
-[A FAIRE - 27/12/2026] 74 fichiers suivis en CRLF (piège sed -i déjà payé) [DEP-6]
+[FAIT W8 29/12/2026] 74 fichiers suivis en CRLF (piège sed -i déjà payé) [DEP-6]
 
 [FAIT - 29/12/2026, W5 : git gc lancé par Baptiste, .git 432 → 187 Mo, fsck sans erreur ; mesures au DONE 2026-12-29 - Construction et proprete] [A FAIRE - 27/12/2026] .git à 428 Mo, PNG images_benchmarks/clic de 3 à 3,6 Mo chacun [DEP-7]

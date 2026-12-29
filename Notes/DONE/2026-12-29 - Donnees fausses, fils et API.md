@@ -221,3 +221,11 @@ le 29/12 14 h 30 sur 3.13, DAT-10 rouge jusqu'au rebuild), verts après.
 - **Relecteur** (29/12 15 h 12) : un défaut, `loads(..., iterator=True, numpy_array_from_list=True)`
   rendait la racine liste en UN tableau (fichier : élément par élément). Corrigé (ndarray 1D →
   `tolist()`, sinon sous-tableaux) ; test paramétré loads == load sur 3 formes ; 595 passés (3.13).
+- **DEP-6** (commit séparé, feu vert du Superviseur 15:21 « seul dans le dépôt ») : `.gitattributes`
+  `* text=auto eol=lf`, binaires nommés (`*.so`, images, polices, `.ods`, …) et
+  `tests/age_testdata/** -text` (vecteurs à octets exacts). 69 fichiers CRLF/mixtes (37 `.h`
+  rapidjson, html/css/js de docs/, rst dont CHANGELOG et LICENSE, 2 `.rtf` texte ; les 34 `.rtf`
+  vus binaires par git restent intacts) convertis dans l'arbre de travail PUIS `git add
+  --renormalize .` : 0 fichier CRLF suivi, diff `--ignore-cr-at-eol` vide hors TODO. Version lue
+  depuis CHANGELOG : `b'Version 0.4.0'` sans `\r`. 595 passés × 3 (3.12.13, 3.13.14, 3.14.6), goldens
+  intacts. Écarté : forcer `*.rtf text` (RTF à images embarquées vus binaires, risque de corruption).

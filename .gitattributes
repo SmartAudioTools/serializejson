@@ -1,0 +1,16 @@
+# Fins de ligne LF pour tous les textes suivis [DEP-6]
+* text=auto eol=lf
+
+# Binaires : jamais convertis
+*.so binary
+*.png binary
+*.tiff binary
+*.woff binary
+*.woff2 binary
+*.ttf binary
+*.ods binary
+*.gz binary
+*.whl binary
+*.npy binary
+# Vecteurs de test age : octets exacts
+tests/age_testdata/** -text
