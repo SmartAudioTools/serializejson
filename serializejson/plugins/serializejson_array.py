@@ -6,7 +6,7 @@ import array
 def serializejson_array(inst):
     typecode = inst.typecode
     max_size = serialize_parameters.array_readable_max_size
-    if typecode == "u":
+    if typecode in ("u", "w"):  # 'w' (3.13+) remplace 'u', retiré en 3.16 [API-8]
         return inst.__class__, (typecode, inst.tounicode()), None
     if isinstance(max_size, dict):
         if typecode in max_size:

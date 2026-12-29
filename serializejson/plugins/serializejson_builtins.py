@@ -192,7 +192,7 @@ def serializejson_bytes(inst):
     if inst.isascii():
         try:
             return ("bytes", None, None, None, None, (inst.decode("ascii_printables"),))
-        except:
+        except Exception:  # pas KeyboardInterrupt [API-9]
             pass
     return ("bytes", None, None, None, None, (RawBytesToBase64(inst), "b64"))
 

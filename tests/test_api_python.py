@@ -169,3 +169,52 @@ def test_api1_loads_iterateur_numpy_comme_un_fichier(tmp_path, texte):
     a = list(serializejson.loads(texte, iterator=True, numpy_array_from_list=True))
     b = list(serializejson.load(str(p), iterator=True, numpy_array_from_list=True))
     assert repr(a) == repr(b)
+
+
+@pytest.mark.parametrize("nom", ["getters", "setters", "properties"])
+def test_api9_getters_setters_properties_en_dict(nom):
+    # un dict {classe: réglage} levait TypeError [API-9]
+    from serializejson import tools
+
+    class Classe:
+        pass
+
+    rendu = getattr(tools, "_get_" + nom)({Classe: True})
+    assert rendu[Classe] is True
+
+
+def test_api9_setstate_avec_order():
+    # state.popitem(attribut) levait TypeError [API-9]
+    from serializejson import tools
+
+    class Classe:
+        pass
+
+    obj = Classe()
+    tools.setstate(obj, {"x": 5, "y": 6}, order=["y", "x"])
+    assert list(obj.__dict__.items()) == [("y", 6), ("x", 5)]
+
+
+def test_api9_chemin_invalide_nomme_le_chemin():
+    # le message gardait « %s » non substitué [API-9]
+    from serializejson import tools
+
+    with pytest.raises(Exception, match=r"a\[1x\] is not a valid path"):
+        tools.from_name("a[1x]", a=[1])
+
+
+@pytest.mark.parametrize("order", [None, ["a", "b"], ["b", "a"]])
+def test_api9_setter_multi_attributs_appele_une_fois(order):
+    # un setter de groupe était rappelé pour chaque membre, et sous order
+    # levait KeyError sur le membre déjà dépilé (relecteur W8) [API-9]
+    from serializejson import tools
+
+    class Classe:
+        appels = []
+
+        def set_ab(self, a, b):
+            self.appels.append((a, b))
+
+    obj = Classe()
+    tools.setstate(obj, {"a": 1, "b": 2}, setters={("a", "b"): "set_ab"}, order=order)
+    assert Classe.appels == [(1, 2)]

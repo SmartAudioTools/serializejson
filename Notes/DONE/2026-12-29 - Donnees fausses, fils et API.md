@@ -229,3 +229,21 @@ le 29/12 14 h 30 sur 3.13, DAT-10 rouge jusqu'au rebuild), verts après.
   --renormalize .` : 0 fichier CRLF suivi, diff `--ignore-cr-at-eol` vide hors TODO. Version lue
   depuis CHANGELOG : `b'Version 0.4.0'` sans `\r`. 595 passés × 3 (3.12.13, 3.13.14, 3.14.6), goldens
   intacts. Écarté : forcer `*.rtf text` (RTF à images embarquées vus binaires, risque de corruption).
+- **API-8** (consigne du Superviseur 15:29 : enchaîner API-8 et API-9) : le greffon array écrit
+  désormais un tableau `'w'` (3.13+) en texte comme `'u'` (`["w","coucou"]` au lieu de bytes b64 qui
+  dépendaient de la taille de wchar) ; l'objet de test prend `'w'` quand `array.typecodes` le connaît.
+  Avertissements de la suite : 16 → 3 (3.13, 3.14), plus aucun « 'u' type code ». 595 × 3 verts,
+  goldens intacts. Un document `["u", …]` se relit toujours (3.13). Écarté : réécrire `'u'` en `'w'`
+  à l'écriture (illisible avant 3.13). Reste consigné : lecture de `'u'` sous 3.16 [API-11].
+- **API-9** (en partie) : `_get_getters/_get_setters/_get_properties` acceptent le dict documenté
+  (le second `if` en faisait un TypeError) ; `setstate(order=…)` dépile par `state.pop(attribut)`
+  (`popitem(attribut)` levait TypeError) ; les trois « %s is not a valid path » nomment le chemin ;
+  7 `except:` nus → `except Exception:` (tools ×4, builtins, `__init__` ×2 ; KeyboardInterrupt n'est
+  plus avalé). Tests `test_api9_*` (5 cas). 600 passés × 3 (3.12.13, 3.13.14, 3.14.6), goldens
+  intacts. Le reste (greffon Qt, doublons, `__version__`, image_conversion) est consigné [API-12] :
+  ce sont des changements de comportement qui demandent chacun un essai Qt.
+- **Relecteur API-8/9** (15 h 39) : le setter de groupe (`setters={("a","b"): …}`) était rappelé
+  pour chaque membre (marque `[attribut]` au lieu de `[k]`) et, sous `order`, levait KeyError sur le
+  membre déjà dépilé (reproduit par le relecteur). Corrigé : marque par membre, membres dépilés avec le
+  groupe, membre absent de l'état sauté dans la boucle `order`. Test paramétré (order None, a-b, b-a :
+  un seul appel). 603 passés × 3, goldens intacts.

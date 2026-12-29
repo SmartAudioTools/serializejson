@@ -21,7 +21,7 @@ try:
     import numpy
 
     use_numpy = True
-except:
+except Exception:  # pas KeyboardInterrupt [API-9]
     use_numpy = False
 ascii_printables_ = ascii_printables  # sert juste à éviter warning
 not_memorized_types = (int, float)
@@ -611,7 +611,7 @@ def setstate(
                     values = []
                     for k in attributs:
                         values.append(state[k])
-                        attribut_to_multi_attributs[attribut] = False
+                        attribut_to_multi_attributs[k] = False  # groupe appliqué une fois [API-9]
                     getattr(self, setters[attributs])(*values)
             elif attribut in setters:
                 getattr(self, setters[attribut])(value)
@@ -619,7 +619,10 @@ def setstate(
                 self.__dict__[intern(attribut)] = value
     else:
         for attribut in order:
-            value = state.popitem(attribut)
+            if attribut not in state:
+                # absent du document, ou membre d'un groupe déjà appliqué
+                continue
+            value = state.pop(attribut)  # popitem() ne prend pas de clé [API-9]
             if attribut[:1] == "~":
                 continue
             if attribut in setattr_:
@@ -643,8 +646,8 @@ def setstate(
                             # attribut as already be poped , state[k] doesn't exciste anymore
                             values.append(value)
                         else:
-                            values.append(state[k])
-                        attribut_to_multi_attributs[attribut] = False
+                            values.append(state.pop(k))
+                        attribut_to_multi_attributs[k] = False  # groupe appliqué une fois [API-9]
                     getattr(self, setters[attributs])(*values)
             elif attribut in setters:
                 getattr(self, setters[attribut])(value)
@@ -1247,7 +1250,7 @@ def instance(
         try:
             # acceleration en allant directement charcher la class_ à partir de la string dans un dictionnaire de cash
             class_ = class_from_class_str_dict[__class__]
-        except:
+        except Exception:  # pas KeyboardInterrupt [API-9]
             class_ = class_from_class_str_dict[__class__] = class_from_class_str(
                 __class__
             )
@@ -1307,7 +1310,7 @@ def instance(
     if __items__:
         try:
             inst.update(__items__)
-        except:
+        except Exception:  # pas KeyboardInterrupt [API-9]
             inst.extend(__items__)
 
     if __dict__ is not None:
@@ -1404,7 +1407,7 @@ def from_name(path, accept_dict_as_object=False, materialize=None, **variables):
                 else:
                     in_var = True
                     element_chars.append(ch)
-                    # raise Exception("%s is not a valid path in json")
+                    # raise Exception("%s is not a valid path in json" % path)
             else:
 
                 # if in_curly:
@@ -1431,7 +1434,7 @@ def from_name(path, accept_dict_as_object=False, materialize=None, **variables):
                             is_first = False
                         element_chars = []
                     else:
-                        raise Exception("%s is not a valid path in json")
+                        raise Exception("%s is not a valid path in json" % path)
                 elif in_simple_quotes:
                     if backslash_escape:
                         # caractère échappé (« \\ », « \' ») : gardé tel quel
@@ -1490,7 +1493,7 @@ def from_name(path, accept_dict_as_object=False, materialize=None, **variables):
                         # is_first = False
                         element_chars = []
                     else:
-                        raise Exception("%s is not a valid path in json")
+                        raise Exception("%s is not a valid path in json" % path)
                     in_squares = False
                     in_var = False
 
@@ -1498,7 +1501,7 @@ def from_name(path, accept_dict_as_object=False, materialize=None, **variables):
                     if ch in valid_char_for_var_name:
                         element_chars.append(ch)
                     else:
-                        raise Exception("%s is not a valid path in json")
+                        raise Exception("%s is not a valid path in json" % path)
         # elif in_curly:
         #    if ch == '}':
         #        in_curly = False
@@ -1689,7 +1692,7 @@ def _getattr(obj, attribut, accept_dict_as_object, materialize=None):
         try:
             # permet de marcher avec slot et properties,mais pas getters
             return getattr(obj, attribut)
-        except:
+        except Exception:  # pas KeyboardInterrupt [API-9]
             for methode in [
                 f"get{attribut}",
                 f"get_{attribut}",
@@ -1710,7 +1713,7 @@ def _get_getters(extra_getters):
         if isinstance(extra_getters, dict):
             for class_, class_getters in extra_getters.items():
                 getters_[class_] = class_getters
-        if isinstance(extra_getters, (list, set, tuple)):
+        elif isinstance(extra_getters, (list, set, tuple)):  # dict accepté [API-9]
             for class_ in extra_getters:
                 getters_[class_] = True
         elif extra_getters is not None:
@@ -1731,7 +1734,7 @@ def _get_setters(extra_setters):
         if isinstance(extra_setters, dict):
             for class_, class_setters in extra_setters.items():
                 setters_[class_] = class_setters
-        if isinstance(extra_setters, (list, set, tuple)):
+        elif isinstance(extra_setters, (list, set, tuple)):  # dict accepté [API-9]
             for class_ in extra_setters:
                 setters_[class_] = True
         else:
@@ -1752,7 +1755,7 @@ def _get_properties(extra_properties):
         if isinstance(extra_properties, dict):
             for class_, class_properties in extra_properties.items():
                 properties_[class_] = class_properties
-        if isinstance(extra_properties, (list, set, tuple)):
+        elif isinstance(extra_properties, (list, set, tuple)):  # dict accepté [API-9]
             for class_ in extra_properties:
                 properties_[class_] = True
         else:

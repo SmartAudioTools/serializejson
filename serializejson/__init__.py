@@ -170,7 +170,7 @@ except ModuleNotFoundError:
     import importlib_metadata
 try:
     __version__ = importlib_metadata.version("serializejson")
-except:
+except Exception:  # pas KeyboardInterrupt [API-9]
     pass
 import builtins
 import os
@@ -2082,7 +2082,7 @@ class Encoder(rapidjson.Encoder):
                 elif type_key is bytes:
                     try:
                         new_key = f"b'{key.decode('ascii_printables')}'"
-                    except:
+                    except Exception:  # pas KeyboardInterrupt [API-9]
                         new_key = f"b64'{b64encode(key).decode('ascii')}'"
                 elif type_key is tuple:
                     key = list(key)

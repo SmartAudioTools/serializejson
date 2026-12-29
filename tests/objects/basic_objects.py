@@ -148,7 +148,8 @@ objects = {
     "binary": {
         "array_signed_char": array.array("b", [1, 2, 3]),
         "array_unsigned_char": array.array("B", [1, 2, 3]),
-        "array_unicode": array.array("u", "coucou"),
+        # 'u' déprécié en 3.13, retiré en 3.16 : 'w' quand il existe [API-8]
+        "array_unicode": array.array("w" if "w" in array.typecodes else "u", "coucou"),
         "array_signed_short": array.array("h", [1, 2, 3]),
         "array_unsigned_short": array.array("H", [1, 2, 3]),
         "array_signed_int": array.array("i", [1, 2, 3]),
