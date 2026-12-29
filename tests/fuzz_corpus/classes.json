@@ -1,0 +1,21 @@
+[
+	{
+		"__class__": "fractions.Fraction",
+		"__init__": [1,3]
+	},
+	{
+		"__class__": "collections.OrderedDict",
+		"__init__": [],
+		"__items__": {
+			"a": 1
+		}
+	},
+	{
+		"__class__": "collections.Counter",
+		"__init__": {
+			"a": 2,
+			"b": 1,
+			"c": 1
+		}
+	}
+]

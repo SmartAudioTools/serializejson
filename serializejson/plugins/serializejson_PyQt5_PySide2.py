@@ -552,14 +552,18 @@ if API:
     def serializejson_QPen(self):
         # ne sauvegarde pas le brush si n'apporte rien de plus que la couleure
         brush = self.brush()
+        # style comparé à l'enum (« == 1 » est faux sous PySide6 : le brush
+        # vide s'écrivait toujours) ; plein implique sans texture, et texture()
+        # (QPixmap) avorterait sans QGuiApplication
         if (
-            brush.style() == 1
-            and not brush.texture().size().width()
+            brush.style() == QtCore.Qt.SolidPattern
             and brush.transform() == QtGui.QTransform()
         ):
-            remove = "brush"
+            remove = ["brush"]
         else:
-            remove = None
+            # setColor remplace le brush par un brush plein : la couleur est
+            # dans le brush, l'écrire en plus effacerait son style à la relecture
+            remove = ["color"]
         state = getstate(
             self,
             split_dict_slots=False,
@@ -577,22 +581,15 @@ if API:
     QtGui.QPen.__serializejson__ = serializejson_QPen
 
     def serializejson_QBrush(self):
-        return (
-            type_str(self),
-            tuple(),
-            getstate(
-                self,
-                split_dict_slots=False,
-                keep=None,
-                add=None,
-                remove="texture",
-                filter_=True,
-                properties=False,
-                getters=False,
-                sort_keys=True,
-                remove_default_values=False,
-            ),
-        )
+        # état écrit à la main : getstate(getters=True) et remove_default_values
+        # appellent texture() (QPixmap), qui avorte le processus sans
+        # QGuiApplication ; textureImage porte déjà la texture
+        state = {"color": self.color(), "style": self.style()}
+        if self.style() == QtCore.Qt.TexturePattern:
+            state["textureImage"] = self.textureImage()
+        if self.transform() != QtGui.QTransform():
+            state["transform"] = self.transform()
+        return type_str(self), tuple(), state
 
     QtGui.QBrush.__serializejson__ = serializejson_QBrush
 
@@ -601,12 +598,18 @@ if API:
     # QtGui.QIcon.__serializejson__ = serializejson_QIcon
 
     def QIcon__eq__(self, other):
+        if not isinstance(other, QtGui.QIcon):
+            return NotImplemented
+        if self.cacheKey() == other.cacheKey():
+            return True
         availableSizes = self.availableSizes()
         if availableSizes != other.availableSizes():
             return False
-        if not availableSizes:
-            return True
-        return False  # il faudrait comparer plus en profondeur
+        # mêmes images à chaque taille disponible
+        return all(
+            self.pixmap(size).toImage() == other.pixmap(size).toImage()
+            for size in availableSizes
+        )
 
     QtGui.QIcon.__eq__ = QIcon__eq__
 
@@ -683,13 +686,18 @@ if API:
         ok = self.save(buff, "PBM")
         assert ok
         data = ba.data()  # fait une copie ?
-        return (
-            f"QtGui.QBitmap.fromData",
-            (data,),
-        )  # rien à partir de la fonction fromData ne permet de savoir qu'elle est une methode de QImage , ni à quel module ell
+        # comme QPixmap : QBitmap.fromData attend (taille, bits, format), pas un
+        # PBM, et n'était pas autorisé ; loadFromData relit le PBM
+        return type_str(self), tuple(), {"data": data}
+
+    def QBitmap_loadPBM(self, data):
+        # loadFromData (hérité de QPixmap) relit en 32 bits : fromImage garde
+        # le monochrome
+        self.swap(QtGui.QBitmap.fromImage(QtGui.QImage.fromData(data, "PBM")))
 
     QtGui.QBitmap.__serializejson__ = serializejson_QBitmap
-    setters[QtGui.QBitmap] = {"data": "loadFromData"}
+    QtGui.QBitmap._serializejson_loadPBM = QBitmap_loadPBM
+    setters[QtGui.QBitmap] = {"data": "_serializejson_loadPBM"}
 
     def serializejson_QImage(self):
         # importé ici : il exige numpy, que le reste du greffon n'exige pas

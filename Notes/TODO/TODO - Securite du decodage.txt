@@ -9,5 +9,5 @@ Ce chantier change des comportements : décision de Baptiste attendue avant de c
 [FAIT W7 - 29/12/2026] Index sidecar cru sans contrôle (resize jusqu'à ~2 Gio, entrées non validées) [SEC-9]
     indexscan.h:660, indexation.py:390-394 ; écriture du sidecar non atomique.
 
-[A FAIRE - 27/12/2026] age : LOGN_MAX = 22 impose ~4 Gio de scrypt ; _logn_par_cle non borné [SEC-10]
+[FAIT W10 29/12/2026, plafond 22 gardé, avis Superviseur] (ouvert le 27/12/2026) age : LOGN_MAX = 22 impose ~4 Gio de scrypt ; _logn_par_cle non borné [SEC-10]
     _encryption.py ; _logn_par_cle garde les mots de passe et n'est pas vidé par _vide_caches. Mineur.

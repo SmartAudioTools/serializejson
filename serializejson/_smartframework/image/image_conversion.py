@@ -1,9 +1,12 @@
 ﻿import numpy
 
-# QtGui et QtCore publies par le greffon Qt de serializejson (seul importateur
-# de ce module) : son binding, quel qu'il soit, plutot qu'un second choisi ici.
-from QtGui import QImage
-from QtCore import QByteArray, QBuffer, QIODevice
+# le binding du greffon Qt de serializejson (seul importateur de ce module),
+# quel qu'il soit, plutot qu'un second choisi ici ; importe de lui et non des
+# noms QtGui/QtCore qu'il publie dans sys.modules
+from serializejson.plugins.serializejson_PyQt5_PySide2 import QtCore, QtGui
+
+QImage = QtGui.QImage
+QByteArray, QBuffer, QIODevice = QtCore.QByteArray, QtCore.QBuffer, QtCore.QIODevice
 
 grayTable = [(255 << 24) + (g << 16) + (g << 8) + g for g in range(256)]
 

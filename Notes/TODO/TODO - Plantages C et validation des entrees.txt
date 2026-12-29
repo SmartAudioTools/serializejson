@@ -12,7 +12,7 @@ Chaque correctif avec son test rouge d'abord.
 [FAIT W7 - 29/12/2026] bytearray parsé sans export de tampon : use-after-free si un rappel le redimensionne [CRA-8]
     do_decode ; à vérifier.
 
-[A FAIRE - 27/12/2026] Corpus de fuzz minimal sur loads (atheris ou AFL) [CRA-9]
+[FAIT W10 29/12/2026, tests/fuzz_loads.py sans atheris, 0 trouvaille graine 0] (ouvert le 27/12/2026) Corpus de fuzz minimal sur loads (atheris ou AFL) [CRA-9]
     Après CRA-1 à CRA-8, pour attraper la suite de la même famille.
 
 [A FAIRE - 27/12/2026] Mineurs du décodeur et de l'écrivain relevés à la lecture [CRA-10]

@@ -195,13 +195,21 @@ def work_factor(password, logn):
 
     For a key whose files are opened on modest devices (a browser tab) and
     whose brute force stays costly enough at a lower cost. Reading accepts any
-    cost from 1 to ``LOGN_MAX``, written in the file.
+    cost from 1 to ``LOGN_MAX`` (22, as the age tool), written in the file:
+    a hostile file can thus claim up to 4 GiB and several seconds of scrypt,
+    checked before any computation, never more.
+
+    The setting is kept for the process; ``work_factor(password,
+    LOGN_ECRITURE)`` forgets it (and the password it holds).
     """
     check_key(password)
     if not isinstance(logn, int) or not 1 <= logn <= LOGN_MAX:
         raise ValueError("logn must be an int from 1 to %d" % LOGN_MAX)
     with _verrou:
-        _logn_par_cle[password] = logn
+        if logn == LOGN_ECRITURE:
+            _logn_par_cle.pop(password, None)
+        else:
+            _logn_par_cle[password] = logn
 
 
 # --- chiffrement -----------------------------------------------------------------
