@@ -112,7 +112,35 @@ Autorisation de commit (29/12, 20 h 06), en réponse à la question « commiter 
 par item, en commits git séparés sans push, ce qui aura été construit ×3, testé ×3, relu et
 validé par le Superviseur : DAT-11, DAT-15, CRA-10, DOC-4, API-12 » — Baptiste : « oui ».
 
-## DAT-15, FIL-4, CRA-10, DOC-4, API-12 — non commencés
+## DAT-15 — `Encoder(p); append; del` laissait « [\n\t »
+
+Cause : `serialize_parameters._owner` (et `_decoder_owner`) tenait une référence FORTE vers le dernier encodeur
+qui avait poussé les paramètres globaux ; l'encodeur ne mourait donc jamais, et sans `close()` la liste restait
+ouverte sur le disque. Correctif :
+- `_owner`/`_decoder_owner` deviennent des `weakref.ref` (python : `_ref_de`, `_proprietaire` ; C :
+  `sj_params_owner_is`, qui compare la cible du weakref — jamais `id()`, une adresse réutilisée serait un succès
+  à tort ; toute autre valeur vaut « pas poussé », une repoussée de trop ne coûte rien).
+- `Encoder.__del__` termine un append resté ouvert (crochet fermant, fichier fermé s'il est à l'encodeur, index
+  rangé) ; `atexit` fait de même pour les encodeurs encore vivants à la sortie (`_appends_ouverts`, WeakSet).
+- Docstrings d'`append` et `close` : appeler `close()` ; la fin automatique est un filet, au mieux, avec un
+  ResourceWarning si elle échoue.
+Alternative écartée : un `weakref.finalize` par encodeur (un objet de plus par append, et l'ordre à la sortie
+ne garantit pas que le fil d'écriture vit encore) ; `__del__` + atexit suffit et ne coûte rien sans append.
+- Seconde retenue, trouvée au premier PGO (22 h 40, encodeur toujours vivant après `gc.collect()`) :
+  `_update_serialize_parameters` recopie tout `self.__dict__` dans le module, y compris la méthode LIÉE
+  `_cle_json` (rappel des clés non-str), qui tient l'encodeur. Elle est retirée du module après la recopie ;
+  seul le C la lit, et sur l'encodeur lui-même. Alternative écartée : ne plus ranger `_cle_json` dans
+  `self.__dict__` (le C la prend dans le `__dict__` de l'encodeur à chaque dump, `sj_rappel` ; son
+  absence y vaut « voie native désactivée » : changement de contrat C, pour rien).
+Tests : `tests/test_append_sans_close.py` (8 ; 7 rouges sur 755b524, verts ×3 avec le correctif).
+
+Coût (banc_dat15.sh, 3.13, HEAD/NEUF/HEAD2 interlacés ×5, `w11/banc_dat15.log`) : médianes dump court
+HEAD 5 607, HEAD2 5 334, NEUF 6 263 ; encodeurs alternés HEAD 25 244, HEAD2 20 680, NEUF 26 544 (ns). Le témoin
+A/A varie de 5 à 20 % (et jusqu'à ×2 d'un tour à l'autre : machine chargée) : aucun écart attribuable n'est
+mesurable à ce bruit. Le surcoût attendu est d'un weakref déréférencé par poussée des paramètres.
+PGO ×3 (23 h 10) : 698 passés ×3.
+
+## FIL-4, CRA-10, DOC-4, API-12 — non commencés
 
 FIL-4, relevé fait pour le plan :
 - `serialize_parameters` est un module rempli par `Encoder._update_serialize_parameters`
@@ -166,3 +194,19 @@ FIL-4, relevé fait pour le plan :
   (remonté par `wait_writes`, HEAD compris : reproduit par une boucle de 300 couples de dumps). Corrigé dans
   `indexscan.h` : pid + compteur atomique dans le nom. `test_deux_dumps_en_vol` ne vérifie plus le sidecar : après `wait_writes()`, 6 couples sur 300 ont l'index d'un autre dump (dont 2 sans index) — rangements non ordonnés, au TODO en DAT-18, hors de ce commit (Superviseur).
   PGO ×3 refait (21 h 55).
+
+### DAT-15 — corrections après relecture (Superviseur + relecteur, 23 h 20)
+
+1. **fp fourni puis fermé par l'appelant** avant la fin de l'append : l'écrivain C gardait le descripteur brut et
+   écrivait « 1\n] » dans le fichier qui l'avait repris. Désormais `_termine_append` voit `fp.closed` (fp non ouvert
+   par l'encodeur), jette le tampon SANS écrire (méthode C neuve `_append_jette` : le destructeur de FdWriteStream ne
+   vide pas, l'écrivain est joint), oublie l'index et avertit (ResourceWarning). Alternative écartée : écrire quand
+   même par le chemin (fp n'en a pas forcément).
+2. **close() en échec** : l'écrivain détruit, `_append_a_ranger` restait vrai et `__del__` rangeait l'index dans le
+   document tronqué. `_append_desarme()` (drapeau, fd, index oublié) avant de relever, dans close() comme dans
+   `_termine_append`.
+3. Commentaire de `_LectureAvance` (propriétaire « référence FORTE ») récrit : les propriétaires sont effacés.
+4. `_appends_ouverts.discard` dans le try de `_termine_append` (module démonté à la sortie).
+Tests : `test_fp_ferme_par_l_appelant_n_ecrit_nulle_part` (rouge avant : « HELLO1\n] »),
+`test_close_en_echec_ne_range_pas_d_index` (rouge avant : index présent ; index_threshold=1 nécessaire, sous le
+seuil il n'y a pas d'index ; descripteur rendu inutilisable par dup2 de /dev/null, jamais par os.close : le numéro libéré était repris par un autre fichier puis refermé par fp, retenu par la trace de pytest.raises — EBADF dans test_blosc2 à la 1re passe PGO). Hors périmètre noté : DAT-19 (fork + exit avec un append ouvert, HEAD aussi).

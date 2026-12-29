@@ -314,6 +314,35 @@ static PyObject* encoding_name = nullptr;
 static PyObject* sj_encoder_type = nullptr;
 static PyObject* sj_decoder_type = nullptr;
 static PyObject* sj_params_module = nullptr;
+
+// `_owner` / `_decoder_owner` : weakref vers le dernier encodeur/décodeur qui
+// a poussé les paramètres globaux — FAIBLE, pour que ce dernier puisse mourir
+// (et un append resté ouvert se terminer, DAT-15). Toute autre valeur (None,
+// ancien greffon) vaut « pas poussé » : un défaut à tort ne coûte qu'une
+// repoussée. Jamais d'id() : une adresse réutilisée serait un succès à tort.
+static bool
+sj_params_owner_is(PyObject* nom, PyObject* self)
+{
+    PyObject* o = PyObject_GetAttr(sj_params_module, nom);
+    if (o == nullptr) {
+        PyErr_Clear();
+        return false;
+    }
+    bool r = false;
+    if (PyWeakref_CheckRefExact(o)) {
+#if PY_VERSION_HEX >= 0x030D0000
+        PyObject* cible = nullptr;
+        if (PyWeakref_GetRef(o, &cible) < 0)
+            PyErr_Clear();
+        r = cible == self;
+        Py_XDECREF(cible);
+#else
+        r = PyWeakref_GetObject(o) == self;
+#endif
+    }
+    Py_DECREF(o);
+    return r;
+}
 static PyObject* owner_name = nullptr;
 static PyObject* decoder_owner_name = nullptr;
 static PyObject* update_parameters_name = nullptr;
@@ -6260,11 +6289,7 @@ decoder_call_corps(PyObject* self, PyObject* args, PyObject* kwargs)
     // garde amortie des paramètres globaux : mêmes comparaisons que
     // l'ancienne voie Python (identité, jamais d'égalité par valeur : un
     // défaut à tort ne coûte qu'une repoussée, un succès à tort serait faux)
-    PyObject* ownerObj = PyObject_GetAttr(sj_params_module, decoder_owner_name);
-    if (ownerObj == nullptr)
-        PyErr_Clear();
-    bool pushed = (ownerObj == self);
-    Py_XDECREF(ownerObj);
+    bool pushed = sj_params_owner_is(decoder_owner_name, self);
     if (pushed) {
         PyObject* guardNames[3] =
             {strict_pickle_name, setters_name, properties_name};
@@ -9949,6 +9974,7 @@ static PyObject* encoder_index_append_range(PyObject* self, PyObject* args);
 static PyObject* encoder_index_append_oublie(PyObject* self, PyObject* unused);
 static PyObject* encoder_append_ferme(PyObject* self, PyObject* unused);
 static int sj_append_ferme(EncoderObject* e);
+static PyObject* encoder_append_jette(PyObject* self, PyObject* Py_UNUSED(unused));
 
 // Le dernier encodage a-t-il dû composer un "$ref" sans connaître la place du
 // maillon dans la liste ? Voir EncoderObject::refImpossible.
@@ -9961,6 +9987,8 @@ encoder_ref_impossible(PyObject* self, PyObject* Py_UNUSED(unused))
 static PyMethodDef encoder_methods[] = {
     {"_append_ferme", (PyCFunction) sj_garde<encoder_append_ferme>, METH_NOARGS,
      "Vide le tampon de la liste en cours d'appends et ferme son écrivain."},
+    {"_append_jette", (PyCFunction) sj_garde<encoder_append_jette>, METH_NOARGS,
+     "Abandonne la liste en cours d'appends sans rien écrire de plus."},
     {"_ref_impossible", (PyCFunction) sj_garde<encoder_ref_impossible>, METH_NOARGS,
      "Le dernier encodage a écrit un $ref sans connaître la place du maillon."},
     {"_index_append_range", (PyCFunction) sj_garde<encoder_index_append_range>,
@@ -10816,6 +10844,24 @@ sj_append_ferme(EncoderObject* e)
     return erreur != 0 ? erreur : fin;
 }
 
+// Abandonne la liste en cours d'appends SANS rien écrire de plus : le tampon
+// (dernier maillon et crochet fermant) est libéré tel quel — le destructeur de
+// FdWriteStream ne vide pas —, l'écrivain est joint. Pour un fp que l'appelant
+// a fermé : son descripteur a pu être repris par un autre fichier (DAT-15).
+static PyObject*
+encoder_append_jette(PyObject* self, PyObject* Py_UNUSED(unused))
+{
+    EncoderObject* e = (EncoderObject*) self;
+    if (e->ecrivainAppend != nullptr) {
+        delete e->fluxAppend;
+        e->fluxAppend = nullptr;
+        e->ecrivainAppend->termine();   // comme sj_append_ferme, GIL tenu
+        delete e->ecrivainAppend;
+        e->ecrivainAppend = nullptr;
+    }
+    Py_RETURN_NONE;
+}
+
 static PyObject*
 encoder_append_ferme(PyObject* self, PyObject* Py_UNUSED(unused))
 {
@@ -11256,11 +11302,7 @@ encoder_call_corps(PyObject* self, PyObject* args, PyObject* kwargs)
     // rappels, plus bas
     bool pushed = false;
     if (sjProtocol) {
-        PyObject* ownerObj = PyObject_GetAttr(sj_params_module, owner_name);
-        if (ownerObj == nullptr)
-            PyErr_Clear();
-        pushed = (ownerObj == self);
-        Py_XDECREF(ownerObj);
+        pushed = sj_params_owner_is(owner_name, self);
         if (!pushed) {
             PyObject* r =
                 PyObject_CallMethodNoArgs(self, update_parameters_name);

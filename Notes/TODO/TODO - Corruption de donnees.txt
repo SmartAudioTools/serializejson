@@ -32,7 +32,7 @@ urgence avec les items par ordre décroissant d'urgence ».
     7724-7730 ; rj.dumps(..., MM_COERCE_KEYS_TO_STRINGS|MM_SORT_KEYS) -> {"2":1,"2":2,"2":3}.
     serializejson passe MM_ONLY_DICTS : non atteint par l'API publique.
 
-[FAIT W11 - 29/12/2026 sha au commit suivant] dump vers un chemin tronque le fichier avant de sérialiser [DAT-11]
+[FAIT W11 - 29/12/2026 755b524] dump vers un chemin tronque le fichier avant de sérialiser [DAT-11]
     Une erreur de sérialisation détruit l'original (aussi _ouvre_chiffre 1282). Écrire à côté puis renommer.
     29/12 (W7) : écriture à côté + renommage essayée puis RETIRÉE avant commit (relecteur) :
     deux dumps en vol vers le même chemin -> l'ancien, renommé en dernier, écrase le nouveau
@@ -55,7 +55,7 @@ urgence avec les items par ordre décroissant d'urgence ».
     au mémo sous un set). Avant : un $ref vers l'intérieur du set, illisible à la relecture.
     Piste : inscrire au mémo sous un set et lever une erreur claire si un $ref vise cette cible.
 
-[A FAIRE - 29/12/2026] Encoder.append sans close() : maillons perdus à la destruction de l'encodeur [DAT-15]
+[FAIT W11 - 30/12/2026 sha au commit suivant] Encoder.append sans close() : maillons perdus à la destruction de l'encodeur [DAT-15]
     Relevé par W8 (rang 8, API-4) : `e = Encoder(p); e.append(1); e.append(2); del e` laisse le fichier
     réduit à « [\n\t » (les maillons dorment dans le tampon C, rien ne le vide à la destruction) ; avec
     e.close() le fichier est juste. Piste : vider et fermer dans un finaliseur (weakref.finalize), ou
@@ -78,3 +78,13 @@ urgence avec les items par ordre décroissant d'urgence ».
     premier dump peut passer après celui du second. Reproduction : 300 couples gros document puis petit indexable.
     Piste : chaîner le rangement au renommage du même écrivain, ou dater l'index (taille + mtime du json) et
     refuser de ranger un index périmé.
+
+[A FAIRE - 29/12/2026] os.fork() puis sys.exit(0) dans l'enfant, un append ouvert : l'enfant se bloque [DAT-19]
+    Relevé du Superviseur 29/12 (relecture DAT-15) : l'atexit de l'enfant termine l'append hérité, dont l'écrivain
+    (fil) n'existe pas dans l'enfant. HEAD aussi : pas une régression de DAT-15. Piste : os.register_at_fork
+    (after_in_child) qui jette les écrivains hérités sans écrire (_append_jette).
+
+[A FAIRE - 30/12/2026] _append_jette n'écrit plus le tampon, mais les tranches DÉJÀ déposées chez l'écrivain partent [DAT-20]
+    Relevé du Superviseur 30/12 (relecture des corrections DAT-15) : termine() (fini=true puis join) draine la file ;
+    sur un fp fermé par l'appelant pendant qu'une tranche est en file, elle part sur le descripteur repris. Course
+    préexistante à HEAD, limitée à un appelant qui ferme fp pendant l'écriture. Remède : vider la file sans l'écrire.

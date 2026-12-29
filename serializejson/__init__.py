@@ -681,6 +681,36 @@ _FLUX_A_DESCRIPTEUR = (io.BufferedWriter, io.BufferedRandom, io.FileIO)
 # se termine dans la foulée : rien ne survit à la fin de l'interpréteur.
 atexit.register(lambda: _attend_ecritures())
 
+# Encodeurs dont un append n'est pas encore fermé (DAT-15) : terminés à la
+# sortie. Inscrit APRÈS l'attente ci-dessus, donc exécuté AVANT elle (LIFO).
+_appends_ouverts = weakref.WeakSet()
+
+
+def _ferme_appends_ouverts():
+    for enc in list(_appends_ouverts):
+        if enc.__dict__.get("_append_a_ranger"):
+            enc._termine_append()
+
+
+atexit.register(_ferme_appends_ouverts)
+
+
+# serialize_parameters._owner / _decoder_owner : référence FAIBLE vers le
+# dernier encodeur/décodeur qui a poussé les paramètres globaux, sans quoi il
+# ne mourrait jamais (DAT-15). Une weakref par instance, gardée sur elle ; le
+# C compare de même (sj_params_owner_is). Jamais id() : adresse réutilisable.
+def _ref_de(obj):
+    d = obj.__dict__
+    r = d.get("_ref_soi")
+    if r is None:
+        r = d["_ref_soi"] = weakref.ref(obj)
+    return r
+
+
+def _proprietaire(nom):
+    r = getattr(serialize_parameters, nom, None)
+    return r() if type(r) is weakref.ref else None
+
 
 def _descripteur(fp):
     """Descripteur d'un flux qui écrit ses octets tels quels, sinon None.
@@ -1475,10 +1505,22 @@ class Encoder(rapidjson.Encoder):
         return self.__call__(obj, return_bytes=True)
 
     def close(self):
+        """
+        Finish the appends: write the closing bracket of the json list, close
+        the file if the encoder opened it and lay its index down.
+        """
         # le crochet fermant de la liste dort dans le tampon C depuis le
         # dernier maillon : le fichier ne devient un json complet qu'ici, et
         # c'est donc ici, et seulement ici, que son index a un sens
-        self._append_ferme()
+        _appends_ouverts.discard(self)
+        try:
+            self._append_ferme()
+        except BaseException:
+            # l'écrivain est déjà détruit : un second passage (__del__, atexit)
+            # « réussirait » à vide puis rangerait l'index dans un document
+            # tronqué — désarmer avant de relever
+            self._append_desarme()
+            raise
         self._append_fd = None
         if self._append_a_ranger:
             self._index_apres_append()
@@ -1487,6 +1529,59 @@ class Encoder(rapidjson.Encoder):
             del self.fp
         # else :
         #    raise Exception("json file already closed")
+
+    def __del__(self):
+        # un append jamais fermé laisserait « [\n\t » : la destruction
+        # termine le document (crochet, index) ; close() reste le geste sûr
+        if self.__dict__.get("_append_a_ranger"):
+            self._termine_append()
+
+    def _termine_append(self):
+        # termine le json d'un append resté ouvert sans close(). Ne ferme fp
+        # que si l'encodeur l'a ouvert lui-même (append vers un chemin) : un
+        # fichier fourni par l'appelant reste le sien. Rien ne sort d'ici.
+        try:
+            _appends_ouverts.discard(self)
+            fp = self.__dict__.get("fp")
+            if (not isinstance(self._append_pour, (str, bytes, os.PathLike))
+                    and getattr(fp, "closed", False)):
+                # fp fourni par l'appelant et déjà fermé par lui : son
+                # descripteur a pu être repris par un autre fichier, où
+                # l'écrivain écrirait la fin de la liste. Abandonner.
+                self._append_desarme(ecrivain=True)
+                warnings.warn("serializejson: append vers %r abandonné, fp "
+                              "fermé par l'appelant avant close()"
+                              % (self._append_pour,), ResourceWarning)
+                return
+            try:
+                self._append_ferme()
+            except BaseException:
+                self._append_desarme()
+                raise
+            self._append_fd = None
+            if self._append_a_ranger:
+                self._index_apres_append()
+            if isinstance(self._append_pour, (str, bytes, os.PathLike)):
+                fp = self.__dict__.pop("fp", None)
+                if fp is not None:
+                    fp.close()
+        except Exception as e:
+            try:
+                warnings.warn("serializejson: append vers %r non terminé "
+                              "(%s) ; appeler close()" % (self._append_pour, e),
+                              ResourceWarning)
+            except Exception:
+                pass
+
+    def _append_desarme(self, ecrivain=False):
+        # plus rien à terminer : ni crochet, ni index. Avec ecrivain=True, le
+        # tampon C est jeté sans écrire (sj_append_reset : le descripteur
+        # n'est plus le nôtre)
+        if ecrivain:
+            self._append_jette()
+        self._append_a_ranger = False
+        self._append_fd = None
+        self._index_append_oublie()
 
     def _append_reset(self):
         # la liste en cours d'append est abandonnée : ni tampon, ni rang, ni
@@ -1597,7 +1692,10 @@ class Encoder(rapidjson.Encoder):
             close :
                 - `True` the file will be closed afterappend and reopen at the next append
                 - `False` (by default) the file will be kepped open for the next append.
-                You will have to manually close se file with encoder.close()
+                Call `encoder.close()` when done: it writes the closing bracket
+                and the index. If it is forgotten, the destruction of the encoder
+                (or the end of the interpreter) closes the list on a best-effort
+                basis, warning with ResourceWarning on failure.
 
 
         """
@@ -1644,6 +1742,7 @@ class Encoder(rapidjson.Encoder):
         # lu par les greffons ni par le C : rien à pousser.
         d = self.__dict__
         d["_append_a_ranger"] = True
+        _appends_ouverts.add(self)
         # chaque append est un dump indépendant : le protocole du tp_call C
         # (poussée amortie, mémo des doublons) se rejoue à chaque appel
         # le rang sert D'ABORD aux $ref : c'est lui qui donne « root[3] », la
@@ -2251,8 +2350,8 @@ class Encoder(rapidjson.Encoder):
         # invalide la poussée amortie des paramètres globaux : le prochain
         # appel repoussera (voir _update_serialize_parameters)
         super().__setattr__(name, value)
-        if name not in Encoder._volatile_attrs and getattr(
-                serialize_parameters, "_owner", None) is self:
+        if name not in Encoder._volatile_attrs and \
+                _proprietaire("_owner") is self:
             serialize_parameters._owner = None
 
     def _update_serialize_parameters(self):
@@ -2261,7 +2360,7 @@ class Encoder(rapidjson.Encoder):
         # attribut de celui-ci a changé (invalidation par __setattr__).
         # Mesuré : cette poussée valait 2,2 µs sur les 3,3 µs d'un dump
         # minuscule — le coût fixe par appel dominait les micro-benchmarks
-        if getattr(serialize_parameters, "_owner", None) is self:
+        if _proprietaire("_owner") is self:
             return
         # résolution des valeurs symboliques :
         #   "cpus"       -> autant de threads que de coeurs, sans garantie
@@ -2312,6 +2411,9 @@ class Encoder(rapidjson.Encoder):
         else:
             self.__dict__["_cle_json"] = None
         serialize_parameters.__dict__.update(self.__dict__)
+        # la méthode liée _cle_json tiendrait l'encodeur vivant depuis le
+        # module (DAT-15) ; seul le C la lit, sur l'encodeur lui-même
+        serialize_parameters.__dict__.pop("_cle_json", None)
         serialize_parameters.__dict__.update(self.plugins_parameters)
         # les plugins lisent les valeurs RÉSOLUES (ni le "determinist"
         # symbolique, ni le seuil par espèce, ne doivent leur parvenir)
@@ -2320,7 +2422,7 @@ class Encoder(rapidjson.Encoder):
             self._seuil_bytes
         serialize_parameters.numpy_size_compression_threshold = \
             self._seuil_numpy
-        serialize_parameters._owner = self
+        serialize_parameters._owner = _ref_de(self)
         serialize_parameters._decoder_owner = None
 
     def _cle_json(self, key):
@@ -3220,7 +3322,7 @@ class Decoder(rapidjson.Decoder):
         serialize_parameters.strict_pickle = self.strict_pickle
         serialize_parameters.setters = self.setters
         serialize_parameters.properties = self.properties
-        serialize_parameters._decoder_owner = self
+        serialize_parameters._decoder_owner = _ref_de(self)
         serialize_parameters._owner = None
 
     def _call_update(self, json, obj):
@@ -3711,10 +3813,10 @@ class _LectureAvance:
                 # tp_call C n'est pas traversé) : les poser ici — sans quoi
                 # l'itération lisait ceux du DERNIER encodeur/décodeur
                 # appelé (défaut préexistant). Poussée par VALEURS, sans
-                # s'inscrire comme propriétaire : _decoder_owner est une
-                # référence FORTE, et une itération abandonnée ne mourrait
-                # jamais (fil et fichier fuités) ; valeurs déjà en place =
-                # aucune écriture, les amortissements des autres tiennent
+                # s'inscrire comme propriétaire : les propriétaires sont
+                # EFFACÉS à chaque écriture, pour forcer la repoussée du
+                # prochain appelant ; valeurs déjà en place = aucune
+                # écriture, les amortissements des autres tiennent
                 if (
                     serialize_parameters.strict_pickle
                     is not decodeur.strict_pickle
