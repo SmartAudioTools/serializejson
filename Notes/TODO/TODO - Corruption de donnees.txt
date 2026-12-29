@@ -1,0 +1,36 @@
+Corruption silencieuse de données (DAT)
+=======================================
+
+Source : Notes/AUDIT 2026-12-27 - Audit complet du depot.md (§ 0 n° 4, 5, 7, 8, § 4), chantiers C et D.
+Baptiste, 28/12/2026 12:33 : « il faudrait faire un plan et un liste de fichier TODO par thèmatique, puis un TODO
+urgence avec les items par ordre décroissant d'urgence ».
+
+[A FAIRE - 28/12/2026] $ref vers un élément de set : irrésoluble, TypeError unhashable dict [DAT-12]
+    b = b'0123456789' ; loads(dumps([{b}, frozenset({(b, 2)})])) -> TypeError : le second b s'écrit
+    {"$ref": "root[0].__init__[0]"}, or le set root[0] n'a plus d'ordre ni d'__init__ une fois construit.
+    Trouvé par W2 en écrivant le test de DAT-2 (28/12 23 h 40). Piste : ne pas viser un élément de set (écrivain).
+
+[A FAIRE - 27/12/2026] numpy en ordre d'octets inverse écrit faux (numpy_array_to_list) [DAT-4]
+    write_buffer_rows 6406-6458 ; >i4 [1,2,3] -> [16777216,33554432,50331648].
+
+[A FAIRE - 27/12/2026] Clé contenant '] : l'aller-retour des $ref casse [DAT-5]
+    path_tracker_string 1077-1081 et 1654 ; {"a']b":[1]} partagé -> KeyError 'a'. Ambiguïté probable . et [.
+
+[A FAIRE - 27/12/2026] complex, range, slice sans PATH_PUSH_INDEX : $ref faux [DAT-6]
+    rapidjson.cpp:7430-7444, probable.
+
+[A FAIRE - 27/12/2026] Plan d'attributs ignore memoContainers : $ref dans le texte d'une clé tuple [DAT-7]
+    rapidjson.cpp:8905-9110, probable.
+
+[A FAIRE - 27/12/2026] Index périmé à taille égale : rend un AUTRE objet sans erreur [DAT-8]
+    indexation.py:267-281 (fraîcheur = root == [0, taille]), probable.
+
+[A FAIRE - 27/12/2026] Références empruntées tenues pendant RECURSE (default() qui mute le conteneur) [DAT-9]
+    listes 7049-7081, 7179 ; dicts 7470, 7543, 7627, 7735 ; __getstate__ 8451 ; recette 8739-8759 ; plan 8933-9098.
+
+[A FAIRE - 27/12/2026] Use-after-free coercedKey (API rapidjson directe seulement) [DAT-10]
+    7724-7730 ; rj.dumps(..., MM_COERCE_KEYS_TO_STRINGS|MM_SORT_KEYS) -> {"2":1,"2":2,"2":3}.
+    serializejson passe MM_ONLY_DICTS : non atteint par l'API publique.
+
+[A FAIRE - 27/12/2026] dump vers un chemin tronque le fichier avant de sérialiser [DAT-11]
+    Une erreur de sérialisation détruit l'original (aussi _ouvre_chiffre 1282). Écrire à côté puis renommer.

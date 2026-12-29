@@ -1,0 +1,25 @@
+Plantages du processus et validation des entrées en C (CRA)
+===========================================================
+
+Source : Notes/AUDIT 2026-12-27 - Audit complet du depot.md (§ 0 n° 6-7, § 4), chantier B.
+Baptiste, 28/12/2026 12:33 : « il faudrait faire un plan et un liste de fichier TODO par thèmatique, puis un TODO
+urgence avec les items par ordre décroissant d'urgence ».
+Chaque correctif avec son test rouge d'abord.
+
+[A FAIRE - 27/12/2026] blosc_decompress_chunks_fn : nbytes size_t casté en int32, total non borné [CRA-7]
+    rapidjson.cpp:11322-11360.
+
+[A FAIRE - 27/12/2026] bytearray parsé sans export de tampon : use-after-free si un rappel le redimensionne [CRA-8]
+    do_decode ; à vérifier.
+
+[A FAIRE - 27/12/2026] Corpus de fuzz minimal sur loads (atheris ou AFL) [CRA-9]
+    Après CRA-1 à CRA-8, pour attraper la suite de la même famille.
+
+[A FAIRE - 27/12/2026] Mineurs du décodeur et de l'écrivain relevés à la lecture [CRA-10]
+    ReplaceInParent 4512-4545 double DECREF ; Key PyMem_Malloc sans PyErr_NoMemory ; Int/Double NULL non testé ;
+    2661 PyList_Append ignoré ; 2976 tp_new non testé ; 2936 PyErr_Clear avale KeyboardInterrupt ; 2341-2345
+    nbytes = 2^32-1 confondu avec l'échec ; validator accepte {}\0poubelle ; module_exec 12313 is_infinite_name au
+    lieu de is_nan_name ; noms internés non testés 12360-12410 ; ASSERT_VALID_SIZE sans DECREF ; dumpedClassesSet
+    fuit (10759-10811) ; fuite de la factory defaultdict 8809 ; sj_type_names_cache non borné 8496 ; classPlans
+    sans INCREF ; str > 4 Gio tronqués ; blosc_set_nthreads int16 ; zigzag_ok non remis à faux ; recette « flat »
+    SystemError (8743-8745).

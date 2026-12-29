@@ -1,0 +1,28 @@
+Fils d'exécution, fork, mémoire, état global (FIL)
+=================================================
+
+Source : Notes/AUDIT 2026-12-27 - Audit complet du depot.md (§ 2, § 3, § 4), chantier E.
+Baptiste, 28/12/2026 12:33 : « il faudrait faire un plan et un liste de fichier TODO par thèmatique, puis un TODO
+urgence avec les items par ordre décroissant d'urgence ».
+
+[A FAIRE - 27/12/2026] fork pendant une écriture en vol : l'enfant se bloque à wait_writes [FIL-1]
+    writerthread.h:222 (EnVol statique, pas d'atfork) ; atexit bloquerait de même (R). Exécuteur de chiffrement
+    non réinitialisé non plus (__init__.py:3717). Correctif : os.register_at_fork.
+
+[A FAIRE - 27/12/2026] std::thread sans try et bad_alloc dans les fils : std::terminate [FIL-2]
+    sjcrypto.h:96-98, serializejson.h:564 et 744, writerthread.h:252 et 347 ; rangeApres, sj_index_lit_py ~11748.
+
+[A FAIRE - 27/12/2026] Reserve rend un curseur même quand malloc a échoué [FIL-3]
+    fdwritestream.h:82-106 et 331-336, probable : écriture hors tampon en mémoire insuffisante.
+
+[A FAIRE - 27/12/2026] serialize_parameters et blosc_set_nthreads globaux, partagés entre fils [FIL-4]
+    Les instances par fil de dumps/dumpb/loads ne protègent pas des paramètres globaux.
+
+[A FAIRE - 27/12/2026] mtScratch partagé par l'Encoder alors que le GIL est rendu [FIL-5]
+    rapidjson.cpp:6928, 7008 ; deux fils sur un même Encoder (listes >= 32 768 nombres). À vérifier.
+
+[A FAIRE - 27/12/2026] _attend_chiffres : popleft() avant exception(), course entre fils [FIL-6]
+    __init__.py:3728-3745, probable.
+
+[A FAIRE - 27/12/2026] id_to_path global jamais purgé [FIL-7]
+    __init__.py:2645, 3778, 4649 : croît sans borne ; jsonpath() peut rendre le chemin d'un objet mort.

@@ -1,0 +1,14 @@
+Construction, publication, tests (PUB)
+======================================
+
+Source : Notes/AUDIT 2026-12-27 - Audit complet du depot.md (§ 0 n° 9, § 1, § 5, § 6), chantier F.
+Baptiste, 28/12/2026 12:33 : « il faudrait faire un plan et un liste de fichier TODO par thèmatique, puis un TODO
+urgence avec les items par ordre décroissant d'urgence ».
+
+[A FAIRE - 27/12/2026] Tests de non-régression des bloquants (json hostile, aller-retours de bytes, numpy muté…) [PUB-2]
+    La suite (424 verts ×3) ne voit aucun des sept bloquants. Les écrire rouges, avec SEC/CRA/DAT.
+
+[A FAIRE - 27/12/2026] Les tests réécrivent des fichiers suivis de tests/serialized à chaque run [PUB-6]
+    + .dumps_times.json / .loads_times.json non suivis. Écrire ailleurs (tmp_path) ou ignorer.
+
+

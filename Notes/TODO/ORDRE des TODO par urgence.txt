@@ -1,0 +1,70 @@
+Ordre de tous les items des TODO, par urgence décroissante
+=========================================================
+
+Baptiste, 28/12/2026 12:33 : « il faudrait faire un plan et un liste de fichier TODO par thèmatique, puis un TODO
+urgence avec les items par ordre décroissant d'urgence ».
+Ce fichier ne porte que l'ordre ; le texte reste dans le TODO. Un item fini sort des deux dans le même geste, son
+identifiant écrit dans la première ligne de son entrée DONE. Plan : Notes/PLAN 2026-12-28 - Suites de l'audit.md.
+
+Préfixes (chemins relatifs à Notes/TODO/) :
+  SEC   TODO - Securite du decodage.txt
+  CRA   TODO - Plantages C et validation des entrees.txt
+  DAT   TODO - Corruption de donnees.txt
+  FIL   TODO - Fils et robustesse.txt
+  API   TODO - API python et greffons.txt
+  PUB   TODO - Construction et publication.txt
+  DOC   TODO - Documentation.txt
+  DEP   TODO - Proprete du depot.txt
+
+Critère : exécution de code > perte de données silencieuse par défaut > plantage du processus > promesse publique
+fausse > défaut atteint par l'API usuelle > robustesse rare > outillage > propreté.
+
+1. Exécution de code depuis un json : FAIT (DONE 2026-12-28)
+2. Perte de données silencieuse, paramètres par défaut : FAIT (DONE 2026-12-28)
+3. Plantage du processus sur entrée forgée : FAIT (DONE 2026-12-28)
+4. Surface d'attaque restante : FAIT (DONE 2026-12-28)
+5. Filet avant toute publication
+   PUB-2   tests de non-régression des bloquants
+6. Données fausses dans des cas moins courants
+   DAT-4   numpy ordre d'octets inverse
+   DAT-11  dump tronque l'original avant de sérialiser
+   DAT-8   index périmé à taille égale
+   DAT-5   clé contenant ']
+   DAT-6   complex / range / slice
+   DAT-7   plan d'attributs et memoContainers
+   DAT-9   références empruntées pendant RECURSE
+7. Fils et mémoire
+   FIL-1   fork pendant une écriture en vol
+   FIL-2   std::thread sans try
+   FIL-3   Reserve après malloc raté
+   FIL-5   mtScratch partagé
+   FIL-6   _attend_chiffres
+   FIL-4   paramètres globaux
+   FIL-7   id_to_path jamais purgé
+   CRA-7   blosc_decompress_chunks int32
+   CRA-8   bytearray redimensionné pendant le parse
+   SEC-9   index sidecar cru sans contrôle
+8. API cassée
+   API-1   loads(iterator=True)
+   API-2   add_jsonpath
+   API-5   dumps(module)
+   API-4   clear() sans fichier
+   API-3   _get_recognized_classes_dict
+   API-6   plugins/module_name.py
+   API-7   pickle_PyQt5 remplace __reduce__
+   DAT-10  coercedKey (API rapidjson directe)
+9. Publication et documentation
+   PUB-6   tests qui réécrivent les goldens
+   DEP-1   c-blosc2 modifié sans patch
+   SEC-10  age LOGN_MAX
+10. Fond de cale
+   CRA-9   corpus de fuzz
+   CRA-10  mineurs C
+   API-8   array 'u' (avant 3.16)
+   API-9   mineurs python
+   DOC-4   docstring du module
+   DOC-5   consolidation CLAUDE.md
+   DEP-2   .gitignore
+   DEP-3   fichiers morts
+   DEP-6   CRLF
+   DEP-7   .git 428 Mo
