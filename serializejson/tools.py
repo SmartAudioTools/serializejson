@@ -1420,6 +1420,9 @@ def from_name(path, accept_dict_as_object=False, materialize=None, **variables):
                         in_squares = False
                         if element_chars:
                             index = int("".join(element_chars))
+                            if type(current) is _ArgumentsVivants:
+                                # index après __init__ : simple obj[index]
+                                current = current.obj
                             current = current[index]
                             is_first = False
                         element_chars = []
@@ -1453,11 +1456,13 @@ def from_name(path, accept_dict_as_object=False, materialize=None, **variables):
                     if element_chars:
                         key = "".join(element_chars)
                         if in_var:
-                            key = (
-                                variables[key]
-                                if key in variables
-                                else __builtins__[key]
-                            )
+                            key = _variable(key, variables)
+                        if (type(current) is _ArgumentsVivants
+                                and isinstance(current.obj, dict)):
+                            # clé après __init__ sur un dict (Counter,
+                            # OrderedDict) : aucun accesseur, le décodage
+                            # de clé ci-dessous s'applique
+                            current = current.obj
                         if isinstance(current, dict) and type(key) is str:
                             # ENVELOPPE de dict à clés non-str : le chemin
                             # porte le texte encodé de la clé, le dict
@@ -1501,11 +1506,7 @@ def from_name(path, accept_dict_as_object=False, materialize=None, **variables):
                 element = "".join(element_chars)
                 if is_first:
                     if in_var:
-                        current = (
-                            variables[element]
-                            if element in variables
-                            else __builtins__[element]
-                        )
+                        current = _variable(element, variables)
                     else:
                         raise Exception(
                             "firts element of path must be a name_of_variable"
@@ -1513,11 +1514,7 @@ def from_name(path, accept_dict_as_object=False, materialize=None, **variables):
                     is_first = False
                 else:
                     if in_var:
-                        element = (
-                            variables[element]
-                            if element in variables
-                            else __builtins__[element]
-                        )
+                        element = _variable(element, variables)
                     current = _getattr(
                         current, element, accept_dict_as_object, materialize
                     )  # permet de marcher avec slot et properties,mais pas getters
@@ -1527,15 +1524,14 @@ def from_name(path, accept_dict_as_object=False, materialize=None, **variables):
             first_ch_of_square = True
 
         elif ch == ".":
+            if not element_chars and path[i - 1 : i] != "]":
+                # ".a" ou "root..a" : pas vide [CRA-6]
+                raise ValueError(f"{path!r} is not a valid path")
             if element_chars:
                 element = "".join(element_chars)
                 if is_first:
                     if in_var:
-                        current = (
-                            variables[element]
-                            if element in variables
-                            else __builtins__[element]
-                        )
+                        current = _variable(element, variables)
                     else:
                         raise Exception(
                             "firts element of path must be a name_of_variable"
@@ -1543,11 +1539,7 @@ def from_name(path, accept_dict_as_object=False, materialize=None, **variables):
                     is_first = False
                 else:
                     if in_var:
-                        element = (
-                            variables[element]
-                            if element in variables
-                            else __builtins__[element]
-                        )
+                        element = _variable(element, variables)
                     current = _getattr(
                         current, element, accept_dict_as_object, materialize
                     )  # permet de marcher avec slot et properties,mais pas getters
@@ -1564,40 +1556,81 @@ def from_name(path, accept_dict_as_object=False, materialize=None, **variables):
         element = "".join(element_chars)
         if is_first:
             if in_var:
-                current = (
-                    variables[element]
-                    if element in variables
-                    else __builtins__[element]
-                )
+                current = _variable(element, variables)
             else:
                 raise Exception("firts element of path must be a name_of_variable")
         else:
             if in_var:
-                element = (
-                    variables[element]
-                    if element in variables
-                    else __builtins__[element]
-                )
+                element = _variable(element, variables)
             current = _getattr(
                 current, element, accept_dict_as_object, materialize
             )  # permet de marcher avec slot et properties,mais pas getters
+    elif in_squares or path[-1:] == ".":
+        # "root." ou "root[" : chemin tronqué, rendait l'objet courant [CRA-6]
+        raise ValueError(f"{path!r} is not a valid path")
+    if type(current) is _ArgumentsVivants:
+        current = current.obj
     return current
 
 
+# noms à double soulignement qu'un chemin $ref peut traverser : les clés
+# réservées de l'enveloppe. Tout autre dunder (__class__, __globals__,
+# __call__...) sortait du document [SEC-2]
+_DUNDERS_DE_CHEMIN = frozenset(
+    ("__init__", "__new__", "__items__", "__state__", "__dict__"))
+
+
+def _refuse_dunder(nom):
+    if (type(nom) is str and nom[:2] == "__" and nom[-2:] == "__"
+            and nom not in _DUNDERS_DE_CHEMIN):
+        raise ValueError(f"{nom!r} is not allowed in a $ref path")
+
+
+def _variable(nom, variables):
+    # premier élément d'un chemin, ou index [nom] : une variable fournie par
+    # l'appelant (root), jamais un builtin (exit, open...) [SEC-2]
+    try:
+        return variables[nom]
+    except KeyError:
+        raise ValueError(f"unknown name {nom!r} in path") from None
+
+
+class _ArgumentsVivants:
+    # `x.__init__` sur un objet DÉJÀ construit : ses arguments de constructeur
+    # ne se lisent plus que par accesseur (parent() d'un QObject). Seul ce pas
+    # autorise l'appel d'un accesseur ; partout ailleurs un [clé] est un
+    # simple obj[clé] [SEC-2]
+    __slots__ = ("obj",)
+
+    def __init__(self, obj):
+        self.obj = obj
+
+
 def _getitem(obj, key):
+    if type(obj) is not _ArgumentsVivants:
+        return obj[key]
+    obj = obj.obj
     try:
         return obj[key]
     except TypeError:
-        # `x.__init__['parent']` sur un objet DEJA construit (mode rehydrate,
-        # ou $ref vers un objet ferme) : l'argument du constructeur n'est plus
-        # accessible que par son accesseur (parent() d'un QObject)
         if type(key) is not str:
             raise
+        _refuse_dunder(key)
         valeur = getattr(obj, key)
-        return valeur() if callable(valeur) else valeur
+        if not callable(valeur):
+            return valeur
+        # seul un ACCESSEUR est appelé, reconnu à son setter (parent /
+        # setParent), même règle que _descend : `root.a.__init__['clear']`
+        # n'appelle plus a.clear() [SEC-2]
+        if not callable(getattr(obj, "set" + key[:1].upper() + key[1:], None)):
+            raise ValueError(f"{key!r} is not an accessor of {type(obj).__name__}")
+        return valeur()
 
 
 def _getattr(obj, attribut, accept_dict_as_object, materialize=None):
+    _refuse_dunder(attribut)
+    if type(obj) is _ArgumentsVivants:
+        obj = obj.obj
     if accept_dict_as_object and type(obj) is dict :#and "__class__" in obj:
         try:
             return obj[attribut]
@@ -1624,7 +1657,8 @@ def _getattr(obj, attribut, accept_dict_as_object, materialize=None):
         # un vrai attribut de données ne porte jamais ces noms réservés
         # (l'encodeur route un état à clé réservée sous __state__)
         if attribut == "__init__":
-            return getattr(obj, "default_factory", obj)
+            fabrique = getattr(obj, "default_factory", None)
+            return fabrique if fabrique is not None else _ArgumentsVivants(obj)
         if attribut[:1] == "~":
             # cle virtuelle d'un greffon sur un objet deja construit
             # (root.~windows[0].~children[2]) : son lecteur la rend

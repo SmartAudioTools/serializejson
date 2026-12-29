@@ -41,7 +41,7 @@ Some of the main features:
 - serialized objects take generally less space than when serialized with pickle: for binary data, the 30% increase due to base64 encoding is in general largely compensated using the lossless `blosc <https://github.com/Blosc/python-blosc>`_ compression.
 - serialized objects are human-readable and easy to read. Unlike pickled data, your data will never become unreadable if your code evolves: you will always be able to modify your datas with a text editor (with find & replace for example if you change an attribut name).
 - serialized objects are text and therefore versionable and comparable with versionning and comparaison tools.
-- can safely load untrusted / unauthenticated sources if authorized_classes list parameter is set carefully with strictly necessary objects (unlike pickle).
+- only rebuilds a built-in list of classes plus those given in the authorized_classes list parameter (unlike pickle): a forged json can neither build other classes, nor call arbitrary methods or attributes, nor import modules, and the known crash paths on malformed input raise an exception instead. Loading untrusted / unauthenticated sources is therefore supported, with two caveats: the classes you authorize must be safe to build from attacker-chosen arguments and state, and resource limits (input size, decompressed size, decryption cost) are not enforced yet, so bound them yourself.
 - can update existing objects recursively instead of override them. serializejson can be used to save and restore in place a complete application state (⚠ not yet well tested).
 - filters attribute starting with "_" by default (unlike pickle). You can keep them if wanted with `filter_ = False`.
 - numpy arrays can be serialized as lists with automatic conversion in both ways or in a conservative way.
@@ -172,6 +172,7 @@ try:
     __version__ = importlib_metadata.version("serializejson")
 except:
     pass
+import builtins
 import os
 import sys
 import queue
@@ -2556,6 +2557,10 @@ class Decoder(rapidjson.Decoder):
         self._authorized_classes_strs = _get_authorized_classes_strings(
             authorized_classes
         )
+        # cache des valeurs de type PROPRE à ce décodeur : le C en sert les
+        # hits sans revérifier, il ne doit donc porter que des classes que CE
+        # décodeur autorise [SEC-3]
+        self._type_values_cache = {}
         self.unauthorized_classes_as_dict = unauthorized_classes_as_dict
         self._class_from_attributes_names = _get_recognized_classes_dict(
             recognized_classes
@@ -2754,6 +2759,8 @@ class Decoder(rapidjson.Decoder):
             ``{"__class__":"eval","__init__":"do_bad_things()"}``
         """
         self._authorized_classes_strs = _get_authorized_classes_strings(classes)
+        self._type_values_cache = {}
+        self._decodeur_cles = None
 
     def set_recognized_classes(self, classes):
         """
@@ -2864,8 +2871,18 @@ class Decoder(rapidjson.Decoder):
         else:
             ok = True
             for nom, valeur in nommes.items():
+                # noms venus du json : jamais un dunder ; une méthode n'est
+                # appelée que si c'est un ACCESSEUR (setter setNom présent),
+                # même règle que _descend [SEC-6]
+                if type(nom) is not str or nom[:2] == "__":
+                    ok = False
+                    break
                 vivant = getattr(live, nom, _ABSENT)
                 accesseur = isinstance(vivant, (types.MethodType, types.BuiltinMethodType))
+                if accesseur and not callable(
+                        getattr(live, "set" + nom[:1].upper() + nom[1:], None)):
+                    ok = False
+                    break
                 if accesseur:
                     try:
                         vivant = vivant()
@@ -3202,7 +3219,21 @@ class Decoder(rapidjson.Decoder):
             # instance déjà construite (mode rehydrate, ou $ref matérialisé) :
             # instance() l'adopte et lui applique l'état
             return instance(**inst)
-        if class_str in self._authorized_classes_strs:
+        autorisee = class_str in self._authorized_classes_strs
+        valeur_type = None
+        if autorisee and class_str == "type":
+            # la valeur d'un type est elle-même une classe à autoriser : sans
+            # ça, "type" importait tout nom ({"__init__": "os.system"}) [SEC-3]
+            valeur_type = inst.get("__init__")
+            if isinstance(valeur_type, str) and valeur_type:
+                if not _type_value_autorisee(
+                    valeur_type, self._authorized_classes_strs
+                ):
+                    autorisee = False
+                    class_str = valeur_type
+            else:
+                valeur_type = None
+        if autorisee:
             for key in ("__init__", "__new__", "__items__"):
                 if key in inst:
                     if (
@@ -3218,9 +3249,11 @@ class Decoder(rapidjson.Decoder):
                 class_str in ("dict", "dict_non_str_keys")
             ):  # je l'ai mis ici car trop specifique à json pour etre dans tools (qui est partagé avec serializePython et serializeRepr)
                 return dict_non_str_keys(inst)
-            return instance(**inst)
+            resultat = instance(**inst)
+            if valeur_type is not None and valeur_type != "NoneType":
+                self._type_values_cache[valeur_type] = resultat
+            return resultat
         if self.unauthorized_classes_as_dict:
-            class_str = inst["__class__"]
             self.not_authorized_classes.add(class_str)
             if self.dotdict:
                 warnings.warn(
@@ -3232,7 +3265,7 @@ class Decoder(rapidjson.Decoder):
                 f"{class_str} not in authorized_classes leaved as dict", Warning
             )
             return inst
-        raise TypeError(f"{inst['__class__']} is not in authorized_classes")
+        raise TypeError(f"{class_str} is not in authorized_classes")
 
     # @profile
     def _exploreToUpdate(self, obj, loaded_node):
@@ -3885,7 +3918,7 @@ def bool_or_dict(value):
 _decodeur_de_cles = threading.local()
 
 
-def _decode_cle(key):
+def _decode_cle(key, decodeur=None):
     premier = key[0] if key else ""
     if premier == "'":
         if key.endswith("'"):
@@ -3911,13 +3944,17 @@ def _decode_cle(key):
                 return float(key)
             except ValueError:
                 pass
-    decodeur = getattr(_decodeur_de_cles, "instance", None)
     if decodeur is None:
-        decodeur = _decodeur_de_cles.instance = Decoder()
+        decodeur = getattr(_decodeur_de_cles, "instance", None)
+        if decodeur is None:
+            decodeur = _decodeur_de_cles.instance = Decoder()
     try:
         key = decodeur(key)
-    except Exception:
+    except rapidjson.JSONDecodeError:
+        # pas du json : une clé str ordinaire
         return key
+    # toute autre erreur (classe non autorisée...) remonte : avant, la clé
+    # restait silencieusement une chaîne [SEC-8]
     if type(key) is list:
         return tuple(key)
     return key
@@ -3932,7 +3969,25 @@ def dict_non_str_keys(dict_):
 
 
 # branchement du repli par clé pour le décodage C (voir Decoder)
-Decoder._decode_cle_exotique = staticmethod(_decode_cle)
+def _decode_cle_exotique(self, key):
+    # clé exotique d'un dict à clés non-str, décodée sous les MÊMES
+    # authorized_classes que le document [SEC-8]
+    sous = self.__dict__.get("_decodeur_cles")
+    if sous is None or sous.unauthorized_classes_as_dict != self.unauthorized_classes_as_dict:
+        sous = self._decodeur_cles = Decoder(
+            authorized_classes=list(self._authorized_classes_strs),
+            unauthorized_classes_as_dict=self.unauthorized_classes_as_dict)
+    decodee = _decode_cle(key, sous)
+    try:
+        hash(decodee)
+    except TypeError:
+        # unauthorized_classes_as_dict : la classe non autorisée devient un
+        # dict, inutilisable en clé — la clé reste son texte, comme avant
+        return key
+    return decodee
+
+
+Decoder._decode_cle_exotique = _decode_cle_exotique
 
 
 # nombre JSON exact (la sonde d'échappement des clés s'y réfère : underscores
@@ -4347,24 +4402,53 @@ def _descend(live, key):
     if type(key) is tuple:
         # sans inscrire la classe dans `constructors` (ce qui priverait ses
         # enveloppes du plan C aux chargements suivants)
+        # Sans import non plus : le module d'une classe dont un objet vivant
+        # existe est déjà chargé ; un nom du json n'importe rien [SEC-5]
         cls = constructors.get(key[1])
         if cls is None:
-            cls = class_from_class_str(key[1])
-        return live if type(live) is cls else None
+            cls = _classe_chargee(key[1])
+        return live if cls is not None and type(live) is cls else None
     if key[:1] == "~":
         getter = rehydrate_getters.get(key)
         return None if getter is None else getter(live)
     if isinstance(live, dict):
         return live.get(key)
+    if key[:2] == "__":
+        return None
     value = getattr(live, key, None)
     if isinstance(value, (types.MethodType, types.BuiltinMethodType)):
         # clé d'état servie par un accesseur (Qt : centralWidget, geometry) :
-        # une clé d'état est un attribut de données, jamais une méthode
+        # une clé d'état est un attribut de données, jamais une méthode.
+        # Seul un ACCESSEUR est appelé, reconnu à son setter (x / setX) :
+        # une clé "shutdown" n'appelle plus live.shutdown() [SEC-5]
+        if not callable(getattr(live, "set" + key[:1].upper() + key[1:], None)):
+            return None
         try:
             return value()
         except TypeError:
             return None
     return value
+
+
+def _classe_chargee(nom):
+    # class_from_class_str sans import : seulement dans les modules déjà
+    # chargés (classe imbriquée comprise : "module.Classe.Interne")
+    morceaux = nom.split(".")
+    for i in range(len(morceaux) - 1, 0, -1):
+        objet = sys.modules.get(".".join(morceaux[:i]))
+        if objet is not None:
+            for nom_attr in morceaux[i:]:
+                objet = getattr(objet, nom_attr, None)
+            return objet if isinstance(objet, type) else None
+    return None
+
+
+def _type_value_autorisee(nom, autorisees):
+    # valeur d'un {"__class__": "type"} : une classe autorisée, ou une classe
+    # native nommée sans module (int, str, NoneType...) [SEC-3]
+    if nom in autorisees or nom == "NoneType":
+        return True
+    return "." not in nom and isinstance(getattr(builtins, nom, None), type)
 
 
 def _get_authorized_classes_strings(classes):

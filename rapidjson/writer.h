@@ -519,7 +519,11 @@ protected:
         if (os_->CompresseDiffere((PyObject*) d, buf, taille, d->clevel,
                                   d->compcode, d->typesize, d->shuffle,
                                   d->blocksize, d->diff_cols, d->tag,
-                                  (PyObject*) d)) {
+                                  nullptr)) {
+            // nullptr : COPIE au dépôt, jamais le tampon de l'appelant — un
+            // tableau numpy (même en lecture seule : vue d'une base
+            // inscriptible) peut changer après le retour de dump, avant que
+            // le fil ne l'ait compressé [DAT-1]
             d->issue = 2;
             return true;
         }

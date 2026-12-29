@@ -6,6 +6,7 @@ except ModuleNotFoundError:
     pass
 else:
     from base64 import b64decode
+    import math
 
     # base64 écrit directement dans la sortie, et compression blosc2 faite en C
     from serializejson.rapidjson import (RawBytesToBase64, BloscToBase64, BloscDiffere,
@@ -112,7 +113,7 @@ else:
                 # quand les blocs de la trame sont ceux de la dérivée,
                 # post-passe C par blocs sinon — une seule passe RAM
                 cols_diff = (
-                    int(numpy.prod(shape_len[1:]))
+                    math.prod(int(d) for d in shape_len[1:])  # [CRA-1] sans débordement int64
                     if isinstance(shape_len, (list, tuple)) and len(shape_len) > 1
                     else 1
                 )

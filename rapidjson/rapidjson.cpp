@@ -69,7 +69,10 @@ static inline size_t sj_latin1_core(const char* s, size_t len,
             i++;
             continue;
         }
-        if (i + 1 >= len || ((unsigned char) s[i + 1] & 0xC0) != 0x80)
+        // [CRA-5] tête 0x80-0xC1 (continuation isolée, surlongue 0xC0/0xC1)
+        // : mal formée, rendue à CPython qui lève UnicodeDecodeError
+        if (c < 0xC2 || i + 1 >= len
+            || ((unsigned char) s[i + 1] & 0xC0) != 0x80)
             return (size_t) -1;
         *d++ = (unsigned char) (((c & 0x03) << 6)
                                 | ((unsigned char) s[i + 1] & 0x3F));
@@ -790,6 +793,11 @@ sj_splice_chunks(WriterT* writer, std::vector<sj_numchunk>& chunks)
 // s'écrivent alors en RawValue, sans re-scan ni re-échappement par clé.
 #define SJ_SHAPE_MAX_KEYS 64
 struct DictShape {
+    // > 0 pendant qu'un dict s'écrit PAR ce plan : un dict descendant qui
+    // tombe sur le même emplacement (profondeur % 4) ne doit ni l'utiliser
+    // ni le réapprendre — il viderait les fragments en cours de lecture
+    // [DAT-3]
+    int enCours = 0;
     std::vector<PyObject*> keys;                          // réfs fortes
     std::vector<std::string> fragments;                   // "clef" prêt à écrire
     std::vector<std::pair<const char*, size_t>> key_strs; // utf-8 emprunté (vivant via keys)
@@ -1240,6 +1248,8 @@ accept_indent_arg(PyObject* arg, unsigned &write_mode, unsigned &indent_count,
         } else if (PyUnicode_Check(arg)) {
             Py_ssize_t len;
             const char* indentStr = PyUnicode_AsUTF8AndSize(arg, &len);
+            if (indentStr == nullptr)
+                return false;   // [CRA-3] surrogate isolé : erreur posée
 
             indent_count = len;
             if (indent_count) {
@@ -1590,8 +1600,23 @@ sj_resolve_ref_path(const char* path, Py_ssize_t length, PyObject* root)
             const char* start = ++p;
             while (p < end && *p != '.' && *p != '[')
                 p++;
-            if (p == start)
-                break;
+            if (p == start) {   // "root." ou "root..a" : repli python, qui refuse [CRA-6]
+                Py_DECREF(current);
+                return nullptr;
+            }
+            // autre dunder que les clés réservées de l'enveloppe : hors du
+            // document (__class__, __globals__...) — repli python, qui
+            // refuse [SEC-2]
+            if (p - start >= 4 && start[0] == '_' && start[1] == '_'
+                && p[-1] == '_' && p[-2] == '_'
+                && !(p - start == 7 && memcmp(start, "__new__", 7) == 0)
+                && !(p - start == 8 && memcmp(start, "__init__", 8) == 0)
+                && !(p - start == 9 && memcmp(start, "__items__", 9) == 0)
+                && !(p - start == 9 && memcmp(start, "__state__", 9) == 0)
+                && !(p - start == 8 && memcmp(start, "__dict__", 8) == 0)) {
+                Py_DECREF(current);
+                return nullptr;
+            }
             // charge d'une ENVELOPPE d'objet : sur l'objet reconstruit, les
             // arguments de __new__ SONT l'objet (tuple), le niveau est donc
             // transparent — avant getattr, qui rendrait la MÉTHODE __new__
@@ -1684,10 +1709,22 @@ sj_resolve_ref_path(const char* path, Py_ssize_t length, PyObject* root)
         } else if (*p == '[') {
             const char* start = ++p;
             Py_ssize_t index = 0;
-            while (p < end && *p >= '0' && *p <= '9')
+            while (p < end && *p >= '0' && *p <= '9') {
+                // borné : au-delà, l'index débordait (UB) et pouvait
+                // reboucler sur un index négatif [CRA-6]
+                if (index > (PY_SSIZE_T_MAX - 9) / 10) {
+                    Py_DECREF(current);
+                    return nullptr;
+                }
                 index = index * 10 + (*p++ - '0');
-            if (p == start || p >= end || *p != ']')
-                break;
+            }
+            if (p == start || p >= end || *p != ']') {
+                // "root[" : p atteint la fin, le test « grammaire non
+                // épuisée » ne l'attrapait pas et la racine était rendue —
+                // repli python, qui refuse [CRA-6]
+                Py_DECREF(current);
+                return nullptr;
+            }
             p++;
             next = PySequence_GetItem(current, index); // forte
             if (next == nullptr)
@@ -1727,6 +1764,32 @@ resolve_ref_path_fn(PyObject* Py_UNUSED(self), PyObject* args)
     return resolved;
 }
 
+
+// [CRA-2] borne de pile C de l'écrivain et du lecteur, par thread : l'adresse sous
+// laquelle une nouvelle profondeur est refusée, lue UNE fois sur la vraie
+// pile du thread (pthread_getattr_np), marge d'un quart de la pile, au plus
+// 512 Kio, laissée à python (default(), levée de l'exception). Sans glibc :
+// pas de borne (comportement d'avant, budget de récursion seul).
+#if defined(__GLIBC__)
+#include <pthread.h>
+static thread_local char* sj_pile_limite = nullptr;
+
+static char*
+sj_pile_limite_calcule()
+{
+    pthread_attr_t attr;
+    void* bas = nullptr;
+    size_t taille = 0;
+    if (pthread_getattr_np(pthread_self(), &attr) != 0)
+        return (char*) 1;
+    pthread_attr_getstack(&attr, &bas, &taille);
+    pthread_attr_destroy(&attr);
+    size_t marge = taille / 4;
+    if (marge > ((size_t) 1 << 19))
+        marge = (size_t) 1 << 19;
+    return (char*) bas + marge;
+}
+#endif
 
 struct PyHandler {
     PyObject* decoderStartObject;
@@ -1869,6 +1932,7 @@ struct PyHandler {
     unsigned datetimeMode;
     unsigned uuidMode;
     unsigned numberMode;
+    static const size_t SJ_PROFONDEUR_MAX = 20000;
     std::vector<HandlerContext> stack;
     // éléments des listes encore ouvertes, dans l'ordre où ils arrivent :
     // chaque niveau y possède une tranche qui commence à son attenteBase, et
@@ -2311,12 +2375,21 @@ struct PyHandler {
                             PyObject* dim = PyList_GET_ITEM(shape, i);
                             if (!PyLong_CheckExact(dim))
                                 return;
-                            cs_cols *= PyLong_AsSsize_t(dim);
+                            // [CRA-1] dimensions forgées : produit vérifié
+                            // (un débordement à 0 donnait SIGFPE plus bas)
+                            Py_ssize_t d = PyLong_AsSsize_t(dim);
+                            if (d <= 0
+                                || __builtin_mul_overflow(cs_cols, d, &cs_cols)) {
+                                PyErr_Clear();
+                                return;   // voie Python, qui valide
+                            }
                         }
-                        if (cs_cols <= 0) {
-                            PyErr_Clear();
+                        Py_ssize_t rb;
+                        if (__builtin_mul_overflow(cs_cols, cs_itemsize, &rb)
+                            || (cs_block_rows > 0
+                                && __builtin_mul_overflow(cs_block_rows, rb,
+                                                          &rb)))
                             return;
-                        }
                     }
                 }
             }
@@ -2621,6 +2694,18 @@ struct PyHandler {
         const HandlerContext& current = env;
 
         if (current.isObject) {
+            // "__class__" ne vient du json que comme NOM : un objet à sa
+            // place (type, instance forgée) court-circuitait la garde
+            // authorized_classes. Les instances que le décodeur y range
+            // lui-même (réhydratation, $ref matérialisé) n'y passent pas
+            // [SEC-1]
+            if (current.keyLength == 9 && !PyUnicode_CheckExact(value)
+                && memcmp(current.key, "__class__", 9) == 0) {
+                Py_DECREF(value);
+                PyErr_SetString(PyExc_ValueError,
+                                "\"__class__\" value must be a string");
+                return false;
+            }
             PyObject* key = KeyString(current.key,
                                       (size_t) current.keyLength);
             if (key == nullptr) {
@@ -2897,6 +2982,36 @@ struct PyHandler {
     // s'il est adopté, aura des arguments égaux à ceux du json) ; un
     // attribut servi par une méthode (accesseur Qt : parent(), comme
     // _descend en python) est lu par son appel sans argument
+    // vrai si `obj` porte un setter appelable pour la clé (x -> setX)
+    static bool SjAccesseur(PyObject* obj, PyObject* cle) {
+        Py_ssize_t n = PyUnicode_GET_LENGTH(cle);
+        if (n == 0)
+            return false;
+        PyObject* reste = PyUnicode_Substring(cle, 1, n);
+        if (reste == nullptr) {
+            PyErr_Clear();
+            return false;
+        }
+        PyObject* nom = PyUnicode_FromFormat("set%c%U",
+            (int) Py_UNICODE_TOUPPER(PyUnicode_READ_CHAR(cle, 0)), reste);
+        Py_DECREF(reste);
+        if (nom == nullptr) {
+            PyErr_Clear();
+            return false;
+        }
+        PyObject* setter = nullptr;
+#if PY_VERSION_HEX >= 0x030D0000
+        PyObject_GetOptionalAttr(obj, nom, &setter);
+#else
+        _PyObject_LookupAttr(obj, nom, &setter);
+#endif
+        Py_DECREF(nom);
+        PyErr_Clear();
+        bool ok = setter != nullptr && PyCallable_Check(setter);
+        Py_XDECREF(setter);
+        return ok;
+    }
+
     PyObject* SjVivant(PyObject* depart, PyObject* cles) {
         PyObject* courant = depart;
         Py_INCREF(courant);
@@ -2923,6 +3038,11 @@ struct PyHandler {
                 suivant = (PyList_Check(courant) || PyTuple_Check(courant))
                     ? PySequence_GetItem(courant, PyLong_AsSsize_t(cle))
                     : nullptr;
+            } else if (PyUnicode_Check(cle)
+                       && PyUnicode_GET_LENGTH(cle) >= 2
+                       && PyUnicode_READ_CHAR(cle, 0) == '_'
+                       && PyUnicode_READ_CHAR(cle, 1) == '_') {
+                suivant = nullptr;   // dunder : jamais un homologue [SEC-5]
             } else {
 #if PY_VERSION_HEX >= 0x030D0000
                 PyObject_GetOptionalAttr(courant, cle, &suivant);
@@ -2931,7 +3051,11 @@ struct PyHandler {
 #endif
                 if (suivant != nullptr
                     && (PyMethod_Check(suivant) || PyCFunction_Check(suivant)))
-                    Py_SETREF(suivant, PyObject_CallNoArgs(suivant));
+                    // clé d'état servie par un ACCESSEUR (Qt : centralWidget,
+                    // geometry), reconnu à son setter x / setX ; une clé
+                    // "shutdown" n'appelle plus live.shutdown() [SEC-5]
+                    Py_SETREF(suivant, SjAccesseur(courant, cle)
+                              ? PyObject_CallNoArgs(suivant) : nullptr);
             }
             PyErr_Clear();
             Py_DECREF(courant);
@@ -3292,9 +3416,37 @@ struct PyHandler {
         return true;
     }
 
+    // [CRA-2] le Reader descend récursivement : sans borne, un json
+    // "[" * 1e6 épuise la pile C (segfault). Borne au-dessus de ce que
+    // l'écrivain sait produire (~5 000 niveaux, sa garde Py_EnterRecursiveCall)
+    bool ProfondeurDepassee() {
+#if defined(__GLIBC__)
+        // le parse principal est RÉCURSIF en C : sur un thread à petite pile,
+        // la pile s'épuise bien avant SJ_PROFONDEUR_MAX [CRA-2]
+        char marque;
+        if (sj_pile_limite == nullptr)
+            sj_pile_limite = sj_pile_limite_calcule();
+        if (&marque < sj_pile_limite) {
+            PyErr_SetString(PyExc_RecursionError,
+                            "maximum nesting depth exceeded while decoding"
+                            " JSON (C stack)");
+            return true;
+        }
+#endif
+        if (stack.size() < SJ_PROFONDEUR_MAX)
+            return false;
+        PyErr_Format(PyExc_RecursionError,
+                     "maximum nesting depth (%d) exceeded while decoding JSON",
+                     (int) SJ_PROFONDEUR_MAX);
+        return true;
+    }
+
     bool StartObject() {
         PyObject* mapping;
         bool key_value_pairs;
+
+        if (ProfondeurDepassee())
+            return false;
 
         if (decoderStartObject != nullptr && fastStartObject) {
             // court-circuite le start_object Python : dict natif, et .root
@@ -3377,6 +3529,8 @@ struct PyHandler {
     // n'est consommé, voie normale), -1 (erreur python posée).
     int SjEnvelopeHead(const char* cls, SizeType clsLength, int slot,
                        const char* slotKey, SizeType slotKeyLength) {
+        if (ProfondeurDepassee())
+            return -1;
         // mêmes gardes que la capture classique (Key/StartObject) : dict
         // natif vierge certifié, pas de hook de chaîne (le nom de classe y
         // passerait), jamais à la racine (le .root du décodeur et le repli
@@ -3821,11 +3975,19 @@ struct PyHandler {
         // liste -> cls(*init), init dict -> positionnel (Counter/Ordered)
         // ou cls(**init), init scalaire -> cls(init) ; puis update/extend
         if (items != nullptr
-            || (cls_length >= 12 && memcmp(cls, "collections.", 12) == 0))
+            || (cls_length >= 12 && memcmp(cls, "collections.", 12) == 0)) {
+            // clés hachées à la construction : les bytes différés doivent
+            // être remplis avant [DAT-2]
+            if (!pendingB64.empty() && !FlushPendingB64())
+                return nullptr;
             return CollectionsConstruct(cls_value, ctor_args, items);
+        }
         switch (cls_length) {
         case 3:   // set
-            if (memcmp(cls, "set", 3) == 0 && PyList_CheckExact(ctor_args))
+            // éléments HACHÉS : un bytes différé (b64 encore à décoder) y
+            // entrerait avec le hash de son tampon vide [DAT-2]
+            if (memcmp(cls, "set", 3) == 0 && PyList_CheckExact(ctor_args)
+                && (pendingB64.empty() || FlushPendingB64()))
                 replacement = PySet_New(ctor_args);
             break;
         case 4:   // type : servi depuis le cache partagé seulement (un HIT
@@ -3915,7 +4077,8 @@ struct PyHandler {
                     }
                 }
             } else if (memcmp(cls, "frozenset", 9) == 0) {
-                if (PyList_CheckExact(ctor_args))
+                if (PyList_CheckExact(ctor_args)
+                    && (pendingB64.empty() || FlushPendingB64()))  // [DAT-2]
                     replacement = PyFrozenSet_New(ctor_args);
             }
             break;
@@ -4554,6 +4717,8 @@ struct PyHandler {
     }
 
     bool StartArray() {
+        if (ProfondeurDepassee())
+            return false;
         PyObject* list = PyList_New(0);
         if (list == nullptr) {
             return false;
@@ -6511,8 +6676,9 @@ sj_cle_parse_json(const char* s)
     Reader reader;
     BaseReaderHandler<UTF8<> > handler;
     StringStream ss(s);
+    // itératif [CRA-2] : une clé "[" * 1e6 épuisait la pile C
     reader.Parse<kParseFullPrecisionFlag | kParseBigIntsAsStringsFlag
-                 | kParseNanAndInfFlag>(ss, handler);
+                 | kParseNanAndInfFlag | kParseIterativeFlag>(ss, handler);
     return !reader.HasParseError();
 }
 
@@ -6563,10 +6729,29 @@ dumps_internal(
     // se déclenche ainsi bien avant l'épuisement de la pile C, quelle que soit
     // la taille des frames (segfault constaté sinon sur 3.12/3.13, dont la
     // marge C_RECURSION_LIMIT est plus étroite que 3.10/3.11/3.14).
+    // [CRA-2] Le budget d'unités ne suffit pas seul : une branche qui ne
+    // prend qu'UNE unité par niveau (tuple, set, deque, OrderedDict… en
+    // enveloppe) et dont la frame est grosse épuisait la pile C avant la
+    // limite de 3.12/3.13 (segfault à 6 000 tuples imbriqués). On compare
+    // donc AUSSI l'adresse de pile courante à la borne du thread.
     struct DepthGuard {
         bool ok;
         explicit DepthGuard(const char* msg) {
             ok = !Py_EnterRecursiveCall(msg);
+#if defined(__GLIBC__)
+            if (!ok)
+                return;
+            char marque;
+            if (sj_pile_limite == nullptr)
+                sj_pile_limite = sj_pile_limite_calcule();
+            if (&marque < sj_pile_limite) {
+                Py_LeaveRecursiveCall();
+                PyErr_SetString(PyExc_RecursionError,
+                                "maximum recursion depth exceeded"
+                                " while JSONifying value (C stack)");
+                ok = false;
+            }
+#endif
         }
         ~DepthGuard() {
             if (ok)
@@ -6656,6 +6841,8 @@ dumps_internal(
     if (PyUnicode_CheckExact(object)) {
         Py_ssize_t l;
         const char* s = PyUnicode_AsUTF8AndSize(object, &l);
+        if (s == nullptr)
+            return false;   // [CRA-3] str non encodable
         if (!PyUnicode_IS_ASCII(object))
             writer->MarkMaybeNonAscii();
         // PyString_ plutôt que String : en connaissant l'objet, un flux vers
@@ -6843,6 +7030,8 @@ dumps_internal(
 	else if (PyUnicode_Check(object)) {
         Py_ssize_t l;
         const char* s = PyUnicode_AsUTF8AndSize(object, &l);
+        if (s == nullptr)
+            return false;   // [CRA-3] str non encodable
         if (!PyUnicode_IS_ASCII(object))
             writer->MarkMaybeNonAscii();
         writer->PyString_(object, s, (SizeType) l);
@@ -7524,7 +7713,7 @@ dumps_internal(
         if (pathTracker && !attrsDict && !(mappingMode & MM_SORT_KEYS)) {
             DictShape& shape =
                 pathTracker->shapes[pathTracker->segments.size() & 3];
-            size_t dsize = (size_t) PyDict_GET_SIZE(object);
+            size_t dsize = shape.enCours ? 0 : (size_t) PyDict_GET_SIZE(object);
             if (dsize && dsize == shape.keys.size()) {
                 PyObject* shape_values[SJ_SHAPE_MAX_KEYS];
                 Py_ssize_t spos = 0;
@@ -7560,7 +7749,9 @@ dumps_internal(
                         }
                         PATH_PUSH_KEY(shape.key_strs[i].first,
                                       shape.key_strs[i].second);
+                        shape.enCours++;
                         bool r = RECURSE(shape_item);
+                        shape.enCours--;
                         PATH_POP();
                         if (!r)
                             return false;
@@ -11305,6 +11496,25 @@ blosc_decompress_chunks_fn(PyObject* Py_UNUSED(self), PyObject* args)
     if (!PyArg_ParseTuple(args, "y*|iinnn", &view, &as_bytearray, &nthreads,
                           &cs_itemsize, &cs_row_elems, &cs_block_rows))
         return nullptr;
+    // [CRA-1/CRA-4] paramètres de somme cumulée venus d'un json forgé :
+    // largeur hors 1/2/4/8 (la voie 64 bits débordait le tas) ou produit
+    // ligne × largeur × bloc qui déborde (division par zéro, SIGFPE)
+    if (cs_row_elems <= 0)
+        cs_itemsize = 0;    // tableau vide : rien à sommer (comme avant)
+    if (cs_itemsize != 0) {
+        Py_ssize_t rb;
+        if ((cs_itemsize != 1 && cs_itemsize != 2 && cs_itemsize != 4
+             && cs_itemsize != 8)
+            || cs_block_rows < 0
+            || __builtin_mul_overflow(cs_itemsize, cs_row_elems, &rb)
+            || (cs_block_rows > 0
+                && __builtin_mul_overflow(cs_block_rows, rb, &rb))) {
+            PyBuffer_Release(&view);
+            PyErr_SetString(PyExc_ValueError,
+                            "blosc_decompress_chunks: invalid cumsum shape");
+            return nullptr;
+        }
+    }
     if (!serializejson_blosc2_ctx_ok) {
         PyBuffer_Release(&view);
         PyErr_SetString(PyExc_RuntimeError,

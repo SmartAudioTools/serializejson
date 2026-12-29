@@ -973,6 +973,18 @@ if API:
         def __setstate__(self, state):
             self.signal = state["signal"]
             self.slot = state["slot"]
+            # noms et objets venus du json : un SIGNAL Qt vers un signal ou
+            # une méthode d'un QObject — jamais n'importe quel objet porteur
+            # d'un connect(), ni une fonction quelconque [SEC-7]. Les méthodes
+            # « _privées » restent admises : l'écrivain les écrit (slot
+            # self._clic), un dunder est déjà refusé par la résolution $ref
+            slot = self.slot
+            if not isinstance(self.signal, QtCore.SignalInstance) or not (
+                isinstance(slot, QtCore.SignalInstance)
+                or isinstance(getattr(slot, "__self__", None), QtCore.QObject)
+            ):
+                raise TypeError("Connection: signal must be a Qt signal and "
+                                "slot a Qt signal or a QObject method")
             # UniqueConnection : une connexion deja refaite par le __init__ de
             # l'objet recharge n'est pas doublee
             self.signal.connect(self.slot, QtCore.Qt.ConnectionType.UniqueConnection)
