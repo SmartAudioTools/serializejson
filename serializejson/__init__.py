@@ -1233,6 +1233,7 @@ class Encoder(rapidjson.Encoder):
         self.plugins_parameters = encoder_parameters.copy()
         self.plugins_parameters.update(plugins_parameters)
         self._append_reset()
+        self._append_rompus = None
         return self
 
     def _applique_profil(self, fichier):
@@ -1409,7 +1410,7 @@ class Encoder(rapidjson.Encoder):
             # l'écrivain est déjà détruit : un second passage (__del__, atexit)
             # « réussirait » à vide puis rangerait l'index dans un document
             # tronqué — désarmer avant de relever
-            self._append_desarme()
+            self._append_rompt()
             raise
         self._append_fd = None
         if self._append_a_ranger:
@@ -1433,6 +1434,7 @@ class Encoder(rapidjson.Encoder):
         # sauf, avec leve=True (append vers une autre cible), une liste qui
         # n'a pas pu s'écrire ; un index impossible reste un avertissement.
         ecrit = False
+        pour = self._append_pour   # oublié si l'écriture échoue
         try:
             _appends_ouverts.discard(self)
             fp = self.__dict__.get("fp")
@@ -1449,7 +1451,7 @@ class Encoder(rapidjson.Encoder):
             try:
                 self._append_ferme()
             except BaseException:
-                self._append_desarme()
+                self._append_rompt()
                 raise
             ecrit = True
             self._append_fd = None
@@ -1464,7 +1466,7 @@ class Encoder(rapidjson.Encoder):
                 raise
             try:
                 warnings.warn("serializejson: append vers %r non terminé "
-                              "(%s) ; appeler close()" % (self._append_pour, e),
+                              "(%s) ; appeler close()" % (pour, e),
                               ResourceWarning)
             except Exception:
                 pass
@@ -1500,11 +1502,116 @@ class Encoder(rapidjson.Encoder):
         finally:
             d["_append_maillon"] = None
 
+    # fichiers qu'un append raté a laissés illisibles : chemin réel -> chemin,
+    # ou id du flux -> flux (tenu vivant, il peut ne pas être hachable)
+    _append_rompus = None
+
+    @classmethod
+    def _append_clef(cls, file):
+        # un même fichier sous deux noms (« ./a », lien) est le même
+        chemin = cls._chemin_index(file)
+        return id(file) if chemin is None else os.path.realpath(chemin)
+
+    def _append_rompt(self):
+        # la liste en cours n'a pas pu s'écrire jusqu'au bout : plus rien à y
+        # terminer, et plus rien à y ajouter tant qu'elle n'est pas réécrite
+        self._append_desarme()
+        cible = self._append_chemin or self.__dict__.get("fp")
+        if self._append_rompus is None:
+            self._append_rompus = {}
+        self._append_rompus[self._append_clef(cible)] = cible
+        if isinstance(self._append_pour, (str, bytes, os.PathLike)):
+            # ouvert par nous : gardé, il écrirait encore dans ce fichier
+            # après que son nom en désigne un autre
+            fp = self.__dict__.pop("fp", None)
+            try:
+                fp.close()
+            except Exception:
+                pass
+        self._append_pour = None
+
+    def _append_refuse(self, file):
+        # refusé tant que son contenu n'est ni vide ni une liste : peu importe
+        # qui l'a réécrit, et un dump raté ou écrit derrière les débris ne
+        # suffit pas. Ce n'est relu en entier qu'après un échec
+        clef = self._append_clef(file)
+        if clef not in self._append_rompus:
+            return
+        _attend_ecritures()
+        try:
+            if isinstance(clef, str):
+                try:
+                    with open(clef, "rb") as f:
+                        contenu = f.read()
+                except FileNotFoundError:
+                    contenu = b""
+            else:
+                file.seek(0)
+                contenu = file.read()
+            sain = not contenu or type(rapidjson.loads(
+                contenu.removeprefix(b"\xef\xbb\xbf"),
+                parse_mode=rapidjson.PM_COMMENTS)) is list
+        except Exception:
+            sain = False
+        if not sain:
+            raise ValueError(
+                "a previous append to %r failed and left it incomplete: "
+                "empty it or write it again before the next append" % (file,))
+        del self._append_rompus[clef]
+
+    def _append_repare(self, coupe, garde):
+        # une exception est sortie au milieu d'un maillon : le début en est
+        # déjà dans le tampon, peut-être sur le disque. On le retire et on
+        # referme la liste sur les maillons d'avant. `coupe` est la fin du
+        # dernier (0 : aucun), None si on ne la connaît pas : un balayage la
+        # retrouve, derrière `garde` maillons (-1 : tous ceux qui sont
+        # entiers). Impossible : le fichier est refusé aux appends suivants.
+        d = self.__dict__
+        fp = d.get("fp")
+        d["_append_index_tenu"] = False
+        try:
+            try:
+                self._append_ferme()
+            finally:
+                d["_append_fd"] = None
+                self._index_append_oublie()
+            if coupe is None:
+                coupe = self._append_fin(fp, garde)
+            fp.seek(coupe)
+            fp.truncate()
+            fp.write(b"]" if coupe and self.indent is None
+                     else b"\n]" if coupe else b"[]")
+            fp.flush()
+        except BaseException:
+            self._append_rompt()
+
+    def _append_fin(self, fp, garde):
+        # fin du dernier maillon à garder. Un flux ouvert en écriture seule se
+        # relit par son chemin, s'il mène toujours au même fichier
+        lecteur = fp
+        if not fp.readable():
+            lecteur = open(self._append_chemin, "rb")
+        try:
+            if lecteur is not fp and not os.path.samestat(
+                    os.fstat(lecteur.fileno()), os.fstat(fp.fileno())):
+                raise OSError("file replaced")
+            combien, _dernier, fin = _bornes_maillons(lecteur, garde)
+        finally:
+            if lecteur is not fp:
+                lecteur.close()
+        if not combien or combien < garde:
+            raise ValueError("elements lost")
+        return fin
+
     def _append_reset(self):
         # la liste en cours d'append est abandonnée : ni tampon, ni rang, ni
         # entrées d'index en attente. Appelé à la construction, et partout où
         # l'encodeur repart de zéro (dump, clear)
-        self._append_ferme()
+        try:
+            self._append_ferme()
+        except BaseException:
+            self._append_rompt()
+            raise
         self._index_append_oublie()
         self._append_a_ranger = False
         self._append_pour = None
@@ -1639,7 +1746,10 @@ class Encoder(rapidjson.Encoder):
             # relire, rien à tronquer — c'est tout ce qui sépare cette voie du
             # détour python qu'elle remplace
             fp, fd = self.fp, self._append_fd
+            coupe = None
         else:
+            if self._append_rompus:
+                self._append_refuse(file)
             ouvert = suite and hasattr(self, "fp")
             # l'append précédent peut encore être en vol : le fichier ne se
             # rouvre, ne se mesure et ne se tronque qu'une fois posé
@@ -1660,6 +1770,11 @@ class Encoder(rapidjson.Encoder):
                 self._append_index_tenu = vide
                 self._index_append_oublie()
             fd = _descripteur(fp)
+            # fin du dernier maillon, avant la virgule qu'on vient d'écrire :
+            # c'est là qu'un maillon raté se retire (_append_repare)
+            coupe = 0 if vide else fp.tell() - (
+                1 if self.indent is None
+                else 2 + len(_append_indent_unit(self.indent).encode()))
         # La comptabilité d'append s'écrit DANS le __dict__, jamais par
         # `self.x = ...` : le `__setattr__` de la classe invalide la poussée
         # amortie des paramètres globaux, qui se rejouait donc à chaque
@@ -1680,10 +1795,21 @@ class Encoder(rapidjson.Encoder):
             # l'ancienne voie, décalage d'indentation compris. Les positions
             # relevées ne seraient pas celles du fichier : pas d'index tenu
             d["_append_index_tenu"] = False
-            self._append_ecrit(obj, rang,
-                               fp=_wrap_append_indent(fp, self.indent),
-                               append=(rang, b"", b"", 0))
-            _close_for_append(fp, self.indent)
+            if rang < 0:
+                # pas de réécriture ici quand un $ref manque de son rang
+                try:
+                    rang = d["_append_rang"] = _bornes_maillons(fp)[0]
+                except Exception:
+                    pass   # flux qui ne se relit pas : rang inconnu
+                fp.seek(0, 2)
+            try:
+                self._append_ecrit(obj, rang,
+                                   fp=_wrap_append_indent(fp, self.indent),
+                                   append=(rang, b"", b"", 0))
+                _close_for_append(fp, self.indent)
+            except BaseException:
+                self._append_repare(coupe, rang)
+                raise
         else:
             # le maillon est indenté d'un cran de plus que le document, et
             # suivi du crochet qui referme la liste — le fichier reste un json
@@ -1710,6 +1836,9 @@ class Encoder(rapidjson.Encoder):
                     index_threshold=(self.index_threshold
                                      if self._append_index_tenu else 0),
                     append=(rang, debut) + fin)
+            except BaseException:
+                self._append_repare(coupe, rang)
+                raise
             finally:
                 d["_append_maillon"] = None
             d["_append_fd"] = fd
@@ -1721,18 +1850,23 @@ class Encoder(rapidjson.Encoder):
                 # la racine du document. On le retire, on compte enfin les
                 # maillons déjà là — un balayage du fichier, qui ne se paie que
                 # dans ce cas et une seule fois — et on le réécrit à son rang.
-                self._append_ferme()
-                self._append_fd = None
-                # le maillon fautif est compté lui aussi : son rang est le
-                # nombre de maillons moins un
-                combien, depart = _bornes_maillons(fp)
-                d["_append_rang"] = combien - 1
-                fp.truncate(depart)
-                fp.seek(depart)
-                self._append_ecrit(
-                    obj, combien - 1, fp=fp, chunk_size=self.chunk_size, fd=fd,
-                    blocking_write=self.disk_write_mode == "blocking",
-                    index_threshold=0, append=(combien - 1, b"") + fin)
+                garde = -1
+                try:
+                    self._append_ferme()
+                    self._append_fd = None
+                    # le maillon fautif est compté lui aussi : son rang est le
+                    # nombre de maillons moins un
+                    combien, depart, _fin = _bornes_maillons(fp)
+                    garde = d["_append_rang"] = combien - 1
+                    fp.truncate(depart)
+                    fp.seek(depart)
+                    self._append_ecrit(
+                        obj, garde, fp=fp, chunk_size=self.chunk_size, fd=fd,
+                        blocking_write=self.disk_write_mode == "blocking",
+                        index_threshold=0, append=(garde, b"") + fin)
+                except BaseException:
+                    self._append_repare(coupe, garde)
+                    raise
                 d["_append_fd"] = fd
         if self._append_rang is not None:
             d["_append_rang"] = self._append_rang + 1
@@ -4638,6 +4772,9 @@ def _open_for_append(fp, indent, queue=True):
             fp.write(b"[")
         else:
             fp.write(b"[\n" + _append_indent_unit(indent).encode())
+    elif length == 2 and indent is not None:
+        # « [] » : même mise en forme que la liste écrite d'un coup
+        fp.write(b"\n" + _append_indent_unit(indent).encode())
     elif length > 2:
         if indent is None:
             try:
@@ -4653,8 +4790,11 @@ def _open_for_append(fp, indent, queue=True):
     return fp, vide
 
 
-def _bornes_maillons(fp):
-    """(nombre de maillons, position du dernier) d'une liste json déjà écrite.
+def _bornes_maillons(fp, garde=-1):
+    """(nombre de maillons, début du dernier, sa fin) d'une liste json écrite.
+
+    `garde` arrête le compte à ce nombre de maillons. Un maillon inachevé en
+    fin de fichier n'est pas compté.
 
     Sans rien désérialiser : la machine à états du découpage incrémental —
     `_scan_appended`, celle qui sert déjà au Decoder à rendre les éléments un
@@ -4663,32 +4803,35 @@ def _bornes_maillons(fp):
     à chaque fin d'élément ; un élément à cheval sur deux tampons est rendu en
     plusieurs morceaux, d'où le `courant` qui n'en retient que le premier.
 
-    Ne sert qu'à rattraper un maillon écrit sans connaître son rang (voir
-    `Encoder.append`) : c'est un balayage complet du fichier.
+    Ne sert qu'à rattraper un maillon écrit sans connaître son rang, ou
+    interrompu par une exception (voir `Encoder.append`) : c'est un balayage complet du fichier.
     """
     fp.flush()
     fp.seek(0)
     etat = (False, 0, 0, False, False, False)
     combien = 0
-    dernier = -1
+    dernier = fin = -1
     courant = -1
     base = 0
     while True:
         tampon = fp.read(1 << 16)
         if not tampon:
-            return combien, dernier
+            return combien, dernier, fin
         depuis = 0
         while True:
-            (debut, _fin, *etat, depuis, coupe) = rapidjson._scan_appended(
+            (debut, bout, *etat, depuis, coupe) = rapidjson._scan_appended(
                 tampon, depuis, *etat)
             if debut < 0:
-                return combien, dernier
+                return combien, dernier, fin
             if courant < 0:
                 courant = base + debut
             if coupe:
                 combien += 1
                 dernier = courant
+                fin = base + bout
                 courant = -1
+                if combien == garde:
+                    return combien, dernier, fin
             if depuis == 0:
                 break
         base += len(tampon)

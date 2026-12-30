@@ -56,6 +56,13 @@ Unreleased
   second Qt object appended with its connections could not be loaded back
 * fix: ``Encoder.append`` to another file completes the list of the previous
   file, which was left truncated
+* fix: an exception raised while ``append`` writes an element no longer leaves
+  an unreadable file: the list is closed again on the elements before it, and
+  can be continued. When that is impossible (disk full, stream that cannot be
+  read back), the next ``append`` of this encoder to this file raises
+  ``ValueError`` until it is emptied or holds a list again
+* fix: ``append`` alternating between two streams without a file descriptor
+  (``BytesIO``) writes the right ``$ref`` when it comes back to the first one
 * note: ``work_factor`` and ``serializejson.jsonpath`` (json path of a loaded
   object) are reachable but not listed in ``__all__``
 
