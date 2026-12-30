@@ -89,3 +89,13 @@ urgence avec les items par ordre décroissant d'urgence ».
     Trouvé par W13, exécuté, préexistant (3bce493), sans append. load(p, iterator=True) d'une liste dont un élément
     s'écrit {"cible": …, "lien": {"__class__": …, "__init__": {"$ref": "root[0]['cible']"}}} : le constructeur reçoit le
     marqueur (TypeError « unexpected keyword argument '$ref' »). load() et loads() de la liste entière sont justes.
+
+[A FAIRE - 30/12/2026] Itération : fichier mal formé accepté sans erreur [API-20]
+    Trouvé par W13 en testant DAT-24, exécuté, préexistant. Là où load() lève JSONDecodeError, load(iterator=True) rend
+    [1, [2]] pour « [1]\n[2] », [1] pour « [1]] » et [1, 2] pour « [1,2 » (liste coupée). Aucun élément perdu, mais un
+    fichier tronqué passe pour complet. À décider : lever à la fin, ou garder (lecture d'un fichier en cours d'append).
+
+[A FAIRE - 30/12/2026] Itération abandonnée pendant une lecture d'avance : fil et fichier ouverts jusqu'au gc suivant [API-21]
+    Trouvé par W13 (échec isolé de test_iterator_abandon_ne_fuit_pas en 3.14 sous charge), exécuté, préexistant. Le
+    décodeur est dans un cycle : si le fil décode pendant le gc.collect(), il y échappe et attend le ramassage suivant.
+    1 fois sur 1465 sans forcer, 20 sur 20 en ralentissant le décodage. Piste : rompre le cycle décodeur / itération.

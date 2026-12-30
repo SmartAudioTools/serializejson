@@ -96,11 +96,25 @@ urgence avec les items par ordre décroissant d'urgence ».
     « can append only to serialized lists » au lieu de se taire ; avec le même objet str, le résultat était déjà silencieux.
     Piste : à l'exception, revenir à la position d'avant le maillon (troncature + tampon jeté), ou refuser la suite.
 
-[A FAIRE - 30/12/2026] append rappelé depuis le __reduce__ de l'objet en cours d'append : document invalide [DAT-23]
+[FAIT W13 - 30/12/2026] append rappelé depuis le __reduce__ de l'objet en cours d'append : document invalide [DAT-23]
     Trouvé à la relecture de DAT-21 (W13), préexistant : même encodeur, même fichier. Piste : refuser par une erreur.
 
-[A FAIRE - 30/12/2026] load(iterator=True) d'un fichier qui n'est pas une liste : éléments perdus en silence [DAT-24]
+[FAIT W13 - 30/12/2026] load(iterator=True) d'un fichier qui n'est pas une liste : éléments perdus en silence [DAT-24]
     Trouvé par W13 en testant API-18, exécuté, préexistant. Le fichier {"b": [3], "c": 1} rend une itération vide ; deux
     documents à la suite, {"a": 1} puis {"b": [3]}, ne rendent que le premier. Dès qu'un « [ » s'y trouve, le découpage
     le prend pour l'ouverture de la liste. Sans « [ », ces fichiers sont rendus entiers. Piste : décider de la forme au
     premier caractère du fichier, et lever une erreur sinon.
+
+[FAIT W13 - 30/12/2026] load(iterator=True) : {"$ref": …} brut sous une deque ou un héritier de dict ou de list [DAT-25]
+    Trouvé à la relecture de DAT-24, préexistant.
+
+[A FAIRE - 30/12/2026] Renvoi brut {"$ref": …} laissé en silence dans un tuple [DAT-26]
+    Trouvé par W13 au fuzz, exécuté (3.13), préexistant. Un tuple imbriqué dans un autre garde le marqueur, à load() comme
+    à l'itération : x = []; x.append((x,)); loads(dumps([(x,)])) rend ({"$ref": "root[0].__new__[0]"},). Tuple cyclique à
+    la racine, t = ([],); t[0].append(t) : loads(dumps(t)) lève une exception obscure. À l'itération seule, d = {2: None};
+    d[2] = (d,) laisse aussi le marqueur. Piste : reconstruire le tuple après coup, sinon lever une erreur claire.
+
+[A FAIRE - 30/12/2026] Rappels non gardés pendant un append : encoder(obj, fp=flux) et fork [DAT-27]
+    Trouvé à la relecture de DAT-23 (W13), exécuté, préexistant. Depuis le __reduce__ de l'objet ajouté,
+    encoder(obj, fp=le même flux) mêle les deux écritures sans erreur (garde à poser dans le C) ; un os.fork() dont l'enfant
+    poursuit la sérialisation y finit en plantage (« free(): invalid pointer »), le fichier du parent reste correct.

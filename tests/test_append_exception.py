@@ -350,3 +350,89 @@ def test_crochet_fermant_rate(indent):
     assert serializejson.loads(f.getvalue()) == [[1]]
     e.append([3], f)
     assert serializejson.loads(f.getvalue()) == [[1], [3]]
+
+
+class Rappel:
+    def __init__(self, geste):
+        self.geste = geste
+
+    def __reduce__(self):
+        self.geste()
+        return complex, (1.0, 2.0)
+
+
+@pytest.mark.parametrize("flux", [False, True])
+@pytest.mark.parametrize("indent", ["\t", None])
+@pytest.mark.parametrize("geste", [
+    "append", "append ailleurs", "dump", "dump ailleurs", "close", "clear"])
+def test_encodeur_rappele_pendant_un_maillon(tmp_path, geste, indent, flux):
+    # DAT-23 : l'encodeur occupé, rappelé par l'objet qu'il ajoute. Les
+    # maillons se mêlaient ; close() détruisait l'écrivain sous lui (plantage)
+    p = str(tmp_path / "a.json")
+    cible = io.BytesIO() if flux else p
+    e = serializejson.Encoder(indent=indent)
+    autre = str(tmp_path / "b.json")
+    gestes = {
+        "append": lambda: e.append([9], cible),
+        "append ailleurs": lambda: e.append([9], autre),
+        "dump": lambda: e.dump([9], cible),
+        "dump ailleurs": lambda: e.dump([9], autre),
+        "close": e.close,
+        "clear": e.clear,
+    }
+    e.append([1], cible)
+    with pytest.raises(RuntimeError, match="still writing an element"):
+        e.append([5, Rappel(gestes[geste]), 6], cible)
+    e.append([2], cible)
+    if flux:
+        relu = serializejson.loads(cible.getvalue())
+    else:
+        e.close()
+        relu = _lit(p)
+    assert relu == [[1], [2]]
+    assert not os.path.exists(autre)
+
+
+def test_dumps_pendant_un_maillon(tmp_path):
+    # rien d'écrit dans la liste : reste permis
+    p = str(tmp_path / "a.json")
+    e = serializejson.Encoder()
+    e.append([5, Rappel(lambda: e.dumps([9])), 6], p)
+    e.append([2], p)
+    e.close()
+    assert _lit(p) == [[5, 1 + 2j, 6], [2]]
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="pas de fork")
+def test_fork_pendant_un_maillon_d_un_autre_fil(tmp_path):
+    # l'append en cours ne finira jamais dans l'enfant : l'encodeur n'y doit
+    # pas rester « occupé »
+    import threading
+    entre, sors = threading.Event(), threading.Event()
+    e = serializejson.Encoder()
+    p, autre = str(tmp_path / "a.json"), str(tmp_path / "b.json")
+
+    def geste():
+        entre.set()
+        sors.wait(20)
+
+    fil = threading.Thread(target=lambda: e.append([Rappel(geste)], p))
+    fil.start()
+    assert entre.wait(20)
+    pid = os.fork()
+    if pid == 0:
+        try:
+            e.append([9], autre)
+            e.close()
+            serializejson.wait_writes()
+            os._exit(0)
+        except BaseException:
+            os._exit(7)
+    try:
+        assert os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) == 0
+    finally:
+        sors.set()
+        fil.join()
+    e.close()
+    assert _lit(p) == [[1 + 2j]]
+    assert _lit(autre) == [[9]]

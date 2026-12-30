@@ -63,6 +63,13 @@ Unreleased
   ``ValueError`` until it is emptied or holds a list again
 * fix: ``append`` alternating between two streams without a file descriptor
   (``BytesIO``) writes the right ``$ref`` when it comes back to the first one
+* fix: calling an encoder again (``append``, ``dump``, ``close``, ``clear``)
+  from the ``__reduce__`` of the element it is appending raises
+  ``RuntimeError``: it mixed the elements in the file or crashed the interpreter
+* fix: ``load(iterator=True)`` of a file that does not start with ``[`` gives
+  every json document it holds: some were silently lost when one contained a list
+* fix: ``load(iterator=True)`` left raw ``{"$ref": ...}`` dicts inside deque,
+  OrderedDict, defaultdict and other dict or list subclasses
 * note: ``work_factor`` and ``serializejson.jsonpath`` (json path of a loaded
   object) are reachable but not listed in ``__all__``
 

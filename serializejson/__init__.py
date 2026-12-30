@@ -599,6 +599,9 @@ def _appends_apres_fork():
     for enc in list(_appends_ouverts):
         enc._append_desarme(ecrivain=True)
         enc._append_pour = None
+        # un append en cours dans un autre fil ne finira jamais ici : son
+        # témoin laisserait l'encodeur occupé pour toujours
+        enc.__dict__["_append_maillon"] = None
     _appends_ouverts.clear()
 
 
@@ -1403,6 +1406,8 @@ class Encoder(rapidjson.Encoder):
         # le crochet fermant de la liste dort dans le tampon C depuis le
         # dernier maillon : le fichier ne devient un json complet qu'ici, et
         # c'est donc ici, et seulement ici, que son index a un sens
+        if self._append_maillon is not None:
+            self._append_occupe()
         _appends_ouverts.discard(self)
         try:
             self._append_ferme()
@@ -1492,6 +1497,13 @@ class Encoder(rapidjson.Encoder):
         if self._append_maillon == -1:
             self.__dict__["_append_ref_relatif"] = True
         return self.json_path_from_id(path_id)
+
+    def _append_occupe(self):
+        # rappelé par le __reduce__ (ou __getstate__…) de l'objet que cet
+        # encodeur est en train d'ajouter : son écrivain serait détruit sous
+        # lui (plantage), ou les deux maillons mêlés dans le fichier
+        raise RuntimeError("this encoder is still writing an element with"
+                           " append: use another encoder")
 
     def _append_ecrit(self, obj, rang, **args):
         # un maillon : __call__, son rang connu des chemins composés en python
@@ -1607,6 +1619,8 @@ class Encoder(rapidjson.Encoder):
         # la liste en cours d'append est abandonnée : ni tampon, ni rang, ni
         # entrées d'index en attente. Appelé à la construction, et partout où
         # l'encodeur repart de zéro (dump, clear)
+        if self._append_maillon is not None:
+            self._append_occupe()
         try:
             self._append_ferme()
         except BaseException:
@@ -1723,6 +1737,8 @@ class Encoder(rapidjson.Encoder):
 
 
         """
+        if self._append_maillon is not None:
+            self._append_occupe()
         self._applique_profil(True)
         if file is None:
             file = self.file
@@ -3523,7 +3539,10 @@ class Decoder(rapidjson.Decoder):
                 # TypeError (défaut préexistant, jamais testé)
                 return iter([self.default_value])
             with open(file, "rb") as tete:
-                if _encryption.is_encrypted(tete.read(64)):
+                debut = tete.read(64)
+                while debut.isspace():
+                    debut = tete.read(64)
+                if _encryption.is_encrypted(debut):
                     raise ValueError(
                         "this document is encrypted: iteration is not"
                         " supported, load it whole with its encryption_key")
@@ -3531,8 +3550,15 @@ class Decoder(rapidjson.Decoder):
         else:
             raise Exception("not yet able to load_iter on %s" % str(type(file)))
         # rang du maillon rendu : il donne la racine de ses « $ref », écrits
-        # depuis celle du FICHIER quand on ne rend ici que le maillon
-        self._ref_rang = 0
+        # depuis celle du FICHIER quand on ne rend ici que le maillon. Une
+        # suite de documents n'a pas de liste autour (-1) : chacun y est déjà
+        # sa propre racine
+        self._ref_rang = (
+            0 if debut.lstrip(b"\xef\xbb\xbf \t\r\n")[:1] == b"[" else -1)
+        if self._ref_rang < 0:
+            # pas de « [ » d'ouverture à attendre : sans quoi le premier venu,
+            # à l'intérieur d'un document, passait pour elle
+            self.file_iter.in_squares = 1
         # lecture d'avance ADAPTATIVE : la voie directe mesure ses décodages,
         # et le fil (_LectureAvance) ne s'engage que si leur moyenne dépasse
         # le seuil — les listes de petits maillons ne paient ni fil ni
@@ -3874,7 +3900,8 @@ class Decoder(rapidjson.Decoder):
                     ref.attente = marqueur["$ref"].attente
                     marqueur["$ref"] = ref
             loaded = self._resolve_duplicates(loaded)
-        self._ref_rang += 1
+        if self._ref_rang >= 0:
+            self._ref_rang += 1
         return loaded
 
 
@@ -4402,6 +4429,20 @@ def _replace_ref_placeholders(root, placeholders):
             # aucun marqueur ne peut s'y trouver
             continue
         else:
+            # deque, héritiers de dict et de list (OrderedDict, defaultdict…) :
+            # leur contenu ne se voit ni dans __dict__ ni dans les slots
+            if isinstance(node, dict):
+                contenu = list(dict.items(node))
+            elif isinstance(node, (list, deque)):
+                contenu = list(enumerate(node))
+            else:
+                contenu = ()
+            for key, value in contenu:
+                replacement = placeholders.get(id(value))
+                if replacement is not None:
+                    node[key] = replacement
+                elif type(value) not in _leaf_types:
+                    stack.append(value)
             node_dict = getattr(node, "__dict__", None)
             if type(node_dict) is dict:
                 # le __dict__ entier peut être un marqueur {"$ref": ...}
