@@ -46,6 +46,8 @@ Unreleased
   ``dump`` and ``load``: they use the default parameters
 * change: importing serializejson with a compiled module from another version
   raises an ``ImportError`` that names the file, instead of failing later
+* fix: under PyQt6, loading a Qt connection that the object's ``__init__`` has
+  already made no longer raises ``TypeError``
 * note: ``work_factor`` and ``serializejson.jsonpath`` (json path of a loaded
   object) are reachable but not listed in ``__all__``
 

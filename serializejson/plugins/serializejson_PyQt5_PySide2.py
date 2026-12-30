@@ -995,7 +995,15 @@ if API:
                                 "slot a Qt signal or a QObject method")
             # UniqueConnection : une connexion deja refaite par le __init__ de
             # l'objet recharge n'est pas doublee
-            self.signal.connect(self.slot, QtCore.Qt.ConnectionType.UniqueConnection)
+            try:
+                self.signal.connect(self.slot, QtCore.Qt.ConnectionType.UniqueConnection)
+            except TypeError:
+                # PyQt lève sur un doublon, avec le texte d'un vrai échec
+                # (PySide rend une connexion fausse). Une connexion ordinaire,
+                # elle, n'échoue que pour de bon : l'erreur sort alors d'ici.
+                # Sinon c'était un doublon, et celle-ci seule est retirée
+                # (disconnect(slot) ôterait la première et l'ordre des appels)
+                QtCore.QObject.disconnect(self.signal.connect(self.slot))
 
     constructors["Connection"] = Connection
 

@@ -63,7 +63,7 @@ urgence avec les items par ordre décroissant d'urgence ».
     self._cle_json` relit le None de l'instance : l'encodeur reste sur la voie python (vitesse seule) ;
     (2) Reference hors document : `_default_one_line` lève TypeError (None + str) là où `default` lève ValueError.
 
-[CONFIÉ W13 - 30/12/2026] PyQt6 : recharger une connexion déjà refaite par __init__ lève TypeError [API-14]
+[FAIT W13 - 30/12/2026] PyQt6 : recharger une connexion déjà refaite par __init__ lève TypeError [API-14]
     Signalé par Worker 321 SmartFramework [AUD-87] (demande de Baptiste du 30/12 10:39 : des tests qui détectent ces pannes) ;
     reproduit par le Sup n° 21. Préexistant à FIL-4 (dit par W321). Connection.__setstate__
     (plugins/serializejson_PyQt5_PySide2.py:998) : connect(slot, UniqueConnection) sur une connexion existante lève sous
