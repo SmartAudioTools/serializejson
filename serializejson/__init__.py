@@ -2,166 +2,45 @@
 serializejson
 =============
 
-+---------------------------+--------------------------------------------------------------------------------------------------------------------------+
-| **Authors**               | `Baptiste de La Gorce <contact@smartaudiotools.com>`_                                                                    |
-+---------------------------+--------------------------------------------------------------------------------------------------------------------------+
-| **PyPI**                  | https://pypi.org/project/serializejson                                                                                   |
-+---------------------------+--------------------------------------------------------------------------------------------------------------------------+
-| **Documentation**         | https://smartaudiotools.github.io/serializejson                                                                          |
-+---------------------------+--------------------------------------------------------------------------------------------------------------------------+
-| **Sources**               | https://github.com/SmartAudioTools/serializejson                                                                         |
-+---------------------------+--------------------------------------------------------------------------------------------------------------------------+
-| **Issues**                | https://github.com/SmartAudioTools/serializejson/issues                                                                  |
-+---------------------------+--------------------------------------------------------------------------------------------------------------------------+
-| **Noncommercial license** | `Prosperity Public License 3.0.0 <https://github.com/SmartAudioTools/serializejson/blob/master/LICENSE-PROSPERITY.rst>`_ |
-+---------------------------+--------------------------------------------------------------------------------------------------------------------------+
-| **Commercial license**    | `Patron License 1.0.0 <https://github.com/SmartAudioTools/serializejson/blob/master/LICENSE-PATRON.rst>`_                |
-|                           | ⇒ `Sponsor me ! <https://github.com/sponsors/SmartAudioTools>`_ or `contact me ! <contact@smartaudiotools.com>`_         |
-+---------------------------+--------------------------------------------------------------------------------------------------------------------------+
+Serialization and deserialization of python objects in JSON, designed as a
+safe, interoperable and human-readable replacement for `pickle`.
 
-
-**serializejson**  is a python library for fast serialization and deserialization
-of python objects in `JSON <http://json.org>`_  designed as a safe, interoperable and human-readable drop-in replacement for the Python `pickle <https://docs.python.org/3/library/pickle.html>`_ package.
-Complex python object hierarchies are serializable, deserializable or updatable in once, allowing for example to save or restore a complete application state in few lines of code.
-The library is build upon
-`python-rapidjson <https://github.com/python-rapidjson/python-rapidjson>`_ and
-`blosc <https://github.com/Blosc/python-blosc>`_  for optional `zstandard <https://github.com/facebook/zstd>`_ compression.
-
-Some of the main features:
-
-- supports Python 3.7 (maybe lower) or greater.
-- serializes arbitrary python objects into a dictionary by adding `__class__` ,and eventually `__init__`, `__new__`, `__state__`, `__items__` keys.
-- calls the same objects methods as pickle. Therefore almost all pickable objects are serializable with serializejson without any modification.
-- for not already pickable object, you will allways be able to serialize it by adding methodes to the object or creating plugins for pickle or serializejson.
-- generally 2x slower than pickle for dumping and 3x slower than pickle for loading (on your benchmark) except for big arrays (optimisation will soon be done).
-- serializes and deserializes bytes and bytearray very quickly in base64, encoded and decoded in C++ directly from and into the JSON stream, with lossless `blosc <https://github.com/Blosc/python-blosc>`_ compression.
-- serialize properties and attributes with getters and setters if wanted (unlike pickle).
-- json data will still be directly loadable if you have transform some attributes in slots or properties in your code since your last serialization. (unlike pickle)
-- can serialize `__init__(self,..)` arguments by name instead of positions, allowing to skip arguments with defauts values and making json datas robust to a change of `__init__` parameters order.
-- serialized objects take generally less space than when serialized with pickle: for binary data, the 30% increase due to base64 encoding is in general largely compensated using the lossless `blosc <https://github.com/Blosc/python-blosc>`_ compression.
-- serialized objects are human-readable and easy to read. Unlike pickled data, your data will never become unreadable if your code evolves: you will always be able to modify your datas with a text editor (with find & replace for example if you change an attribut name).
-- serialized objects are text and therefore versionable and comparable with versionning and comparaison tools.
-- only rebuilds a built-in list of classes plus those given in the authorized_classes list parameter (unlike pickle): a forged json can neither build other classes, nor call arbitrary methods or attributes, nor import modules, and the known crash paths on malformed input raise an exception instead. Loading untrusted / unauthenticated sources is therefore supported, with two caveats: the classes you authorize must be safe to build from attacker-chosen arguments and state, and resource limits (input size, decompressed size, decryption cost) are not enforced yet, so bound them yourself.
-- can update existing objects recursively instead of override them. serializejson can be used to save and restore in place a complete application state (⚠ not yet well tested).
-- filters attribute starting with "_" by default (unlike pickle). You can keep them if wanted with `filter_ = False`.
-- numpy arrays can be serialized as lists with automatic conversion in both ways or in a conservative way.
-- supports circular references and serialize only once duplicated objects, lists and dictionaries, using "$ref" key an path to the first occurance in the json : `{"$ref": "root.xxx.elt"}`.
-- accepts json with comment (// and /\* \*/) if `accept_comments = True`.
-- can automatically recognize objects in json from keys names and recreate them, without the need of `__class__` key, if passed in `recognized_classes`.
-- serializejson is easly interoperable outside of the Python ecosystem with this recognition of objects from keys names or with `__class__` translation between python and other language classes.
-- dump and load support string path.
-- can iteratively encode (with append) and decode (with iterator) a list in json file, which helps saving memory space during the process of serialization and deserialization and useful for logs.
+- Requires Python 3.12 or later. The C++ extension embeds a fork of rapidjson
+  and compresses big binary data with a bundled fork of c-blosc2 (lossless).
+  It also runs under Pyodide (WebAssembly), without background threads.
+- Arbitrary objects are written as dictionaries with a ``__class__`` key, using
+  the same object methods as pickle.
+- ``dumps``, ``dumpb``, ``dump``, ``append``, ``loads``, ``load`` functions, or
+  reusable ``Encoder`` and ``Decoder`` classes.
+- ``dump`` to a path returns before the file is fully written: ``load`` waits
+  for the pending writes, other readers must call ``wait_writes()`` first.
+- ``dump`` to a path writes by default a position index in a hidden file beside
+  the json (``index="sidecar"``), used by ``load(file, path=...)`` to read a
+  single object.
+- Objects are rebuilt as the parse goes (``rehydrate=True``, the default); with
+  ``obj=``, existing objects are updated in place.
+- Optional password encryption in the age v1 format (``encryption_key``).
 
 .. warning::
 
-    **⚠** Do not load serializejson files from untrusted / unauthenticated sources without carefully setting the load authorized_classes parameter.
+    Loading rebuilds only the built-in authorized classes, those of the plugins
+    and those given in ``authorized_classes``: only authorize classes that are
+    safe to build from attacker-chosen arguments and state. The size of the
+    input and of the decompressed data is not limited, bound them yourself
+    before loading untrusted data.
 
-    **⚠** Never dump a dictionary with the `__class__` key, otherwise serializejson will attempt to reconstruct an object when loading the json.
-    Be careful not to allow a user to manually enter a dictionary key somewhere without checking that it is not `__class__`.
-    Due to current limitation of rapidjson we cannot we cannot at the moment efficiently detect dictionaries with the `__class__` key to raise an error.
+.. warning::
 
+    A "__class__" key in a plain dict is escaped when dumping, but not in a
+    ``serializejson.dotdict``: a dotdict holding this key is read back as an
+    object. Do not let a user choose the keys of a dotdict you dump.
 
-Installation
-============
-
-**Last offical release**
-
-.. code-block::
-
-    pip install serializejson
-
-**Developpement version unreleased**
-
-.. code-block::
-
-    pip install git+https://github.com/SmartAudioTools/serializejson.git
-
-Examples
-================
-
-**Serialization with fonctions API**
-
-.. code-block:: python
-
-    import serializejson
-
-    # serialize in string
-    object1 = set([1,2])
-    dumped1 = serializejson.dumps(object1)
-    loaded1 = serializejson.loads(dumped1)
-    print(dumped1)
-    >{
-    >        "__class__": "set",
-    >        "__init__": [1,2]
-    >}
-
-
-    # serialize in file
-    object2 = set([3,4])
-    serializejson.dump(object2,"dumped2.json")
-    loaded2 = serializejson.load("dumped2.json")
-
-**Serialization with classes based API.**
-
-.. code-block:: python
-
-    import serializejson
-    encoder = serializejson.Encoder()
-    decoder = serializejson.Decoder()
-
-    # serialize in string
-
-    object1 = set([1,2])
-    dumped1 = encoder.dumps(object1)
-    loaded1 = decoder.loads(dumped1)
-    print(dumped1)
-
-    # serialize in file
-    object2 = set([3,4])
-    encoder.dump(object2,"dumped2.json")
-    loaded2 = decoder.load("dumped2.json")
-
-**Update existing object**
-
-.. code-block:: python
-
-    import serializejson
-    object1 = set([1,2])
-    object2 = set([3,4])
-    dumped1 = serializejson.dumps(object1)
-    print(f"id {id(object2)} :  {object2}")
-    serializejson.loads(dumped1,obj = object2, updatables_classes = [set])
-    print(f"id {id(object2)} :  {object2}")
-
-**Iterative serialization and deserialization**
-
-.. code-block:: python
-
-    import serializejson
-    encoder = serializejson.Encoder("my_list.json",indent = None)
-    for elt in range(3):
-        encoder.append(elt)
-    print(open("my_list.json").read())
-    for elt in serializejson.Decoder("my_list.json"):
-        print(elt)
-    >[0,1,2]
-    >0
-    >1
-    >2
-
-More examples and complete documentation `here <https://smartaudiotools.github.io/serializejson/>`_
-
-License
-=======
-
-Copyright 2020 Baptiste de La Gorce
-
-For noncommercial use or thirty-day limited free-trial period commercial use, this project is licensed under the `Prosperity Public License 3.0.0 <https://github.com/SmartAudioTools/serializejson/blob/master/LICENSE-PROSPERITY.rst>`_.
-
-For non limited commercial use, this project is licensed under the `Patron License 1.0.0 <https://github.com/SmartAudioTools/serializejson/blob/master/LICENSE-PATRON.rst>`_.
-To acquire a license please `contact me <mailto:contact@smartaudiotools.com>`_, or just `sponsor me on GitHub <https://github.com/sponsors/SmartAudioTools>`_ under the appropriate tier ! This funding model helps me making my work sustainable and compensates me for the work it took to write this crate!
-
-Third-party contributions are licensed under `Apache License, Version 2.0 <http://www.apache.org/licenses/LICENSE-2.0>`_ and belong to their respective authors.
+- Author: Baptiste de La Gorce <contact@smartaudiotools.com>
+- PyPI: https://pypi.org/project/serializejson
+- Documentation: https://smartaudiotools.github.io/serializejson
+- Sources and issues: https://github.com/SmartAudioTools/serializejson
+- License: Prosperity Public License 3.0.0 (noncommercial use and thirty-day
+  commercial trial) or Patron License 1.0.0 (commercial use), see LICENSE.rst.
 """
 
 try:
@@ -1019,6 +898,12 @@ class Encoder(rapidjson.Encoder):
                 but is much slower than in base 64 for big arrays. If you have lot or large numpy int32 arrays and
                 performance matters, then you should stay with default value 0.
 
+        numpy_array_use_numpyB64 (bool):
+            True (default): numpy arrays not written as readable lists are saved
+            as `{"__class__": "numpyB64", ...}` (base64, compressed if
+            `bytes_compression`). False: saved as `numpy.ndarray` with
+            shape, dtype and a bytearray, never compressed.
+
         numpy_array_to_list:
             whether numpy array should be serialized as list.
 
@@ -1096,22 +981,6 @@ class Encoder(rapidjson.Encoder):
             extra keys arguments are stocked in "serialize_parameters"
             global module and accessible in plugins module in order to allow
             the choice between serialization options in plugins.
-
-    """
-
-    """
-        bytearray_use_bytearrayB64:
-            save bytearray with references to serializejson.bytearrayB64
-            instead of verbose use of base64.b64decode. It save space but make
-            the json file dependent of the serializejson module.
-
-        numpy_array_use_numpyB64:
-            save numpy arrays with references to serializejson.numpyB64
-            instead of verbose use of base64.b64decode. It save space but make
-            the json file dependent of the serializejson module.
-
-
-
 
     """
 
@@ -2707,6 +2576,16 @@ class Decoder(rapidjson.Decoder):
             instead of recreated ; the others are created. Children created by
             an `__init__` are adopted, not duplicated. `updatables_classes`
             restricts the adoption to the given classes.
+
+        encryption_key (str or None):
+            The password of an encrypted document (age v1 format, binary or
+            ASCII armor, recognized automatically). With a key, `load` and
+            `loads` only accept encrypted documents and raise
+            `serializejson.DecryptionError` if the data is not encrypted, is
+            malformed or modified, or if the password is wrong. The document
+            is decrypted as a whole: iteration and `load(path=...)` raise
+            ValueError. Without key (default), loading an encrypted document
+            raises ValueError.
     """
 
     """
@@ -2903,8 +2782,8 @@ class Decoder(rapidjson.Decoder):
         Load object from json string or bytes.
 
         Args:
-            s:
-                the json string.
+            json:
+                the json string or bytes.
             obj (optional):
                 If provided, the object `obj` will be updated and no new object will be created.
 

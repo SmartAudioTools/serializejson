@@ -6,11 +6,15 @@ Baptiste, 28/12/2026 12:33 : « il faudrait faire un plan et un liste de fichier
 urgence avec les items par ordre décroissant d'urgence ».
 (La promesse « safely load untrusted » est en [SEC-4], plus urgente.)
 
-[A FAIRE - 27/12/2026] Docstring du module = vieux README (Python 3.7, python-blosc) [DOC-4]
+[FAIT W11 - 30/12/2026 sha au commit suivant] Docstring du module = vieux README (Python 3.7, python-blosc) [DOC-4]
     __init__.py:1-60 ; encryption_key absent de la docstring du Decoder ; « s » au lieu de « json » (2679) ;
     bloc mort 999-1013.
 
-[FAIT - 29/12/2026, W6 → Notes/DONE/2026-12-29 - CLAUDE.md consolide.md] [A FAIRE - 27/12/2026] Consolider CLAUDE.md (900+ lignes de récits datés, passages périmés) [DOC-5]
+[FAIT - 29/12/2026, W6 → Notes/DONE/2026-12-29 - CLAUDE.md consolide.md] Consolider CLAUDE.md (900+ lignes de récits datés, passages périmés) [DOC-5]
     Plan en cinq parties proposé dans l'AUDIT § 8 : démarrage, invariants par sous-système, pièges par thème,
     liste « ouvert », récits déplacés dans Notes/. Périmés : SjAncre/_adopted, load_application, libcrypto/dlopen,
     façades sodium, « RIEN n'est commité », import SmartFramework, 3.10 « à reconsolider ».
+
+[A FAIRE - 29/12/2026] README périmé [DOC-6]
+    W11 29/12 : il annonce Python 3.10 à 3.14 (python_requires >= 3.12, roues cp312-cp314) et dit encore « Never dump
+    a dictionary with the __class__ key » (vrai seulement pour dotdict, voir DAT-16).
