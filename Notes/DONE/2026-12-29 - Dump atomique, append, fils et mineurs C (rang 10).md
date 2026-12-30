@@ -188,6 +188,7 @@ FIL-4, relevé fait pour le plan :
 - Relevés hors item (non corrigés, au TODO : DAT-16, DOC-6, API-13) : `dotdict({"__class__": "set"})` se relit en `set()` ; README annonce
   encore 3.10-3.14 et l'interdit `__class__` ; `_cle_json` resté None après sort_keys remis à False (vitesse seule) ;
   `Reference` hors document : TypeError dans `_default_one_line` au lieu du ValueError de `default`.
+- API-12 commité seul (30/12, 01 h 40), patch rejoué sur le commit DOC-4 : suite complète 715 ×3 ; sonde clés tuple/frozenset/float/None/bool/bytes/int identique avec ou sans sort_keys (3.12, 3.14).
 - DOC-4 commité seul (30/12, 01 h 30) après bascule de la copie : suite complète ×3 (3.12, 3.13, 3.14) ; à la relecture, `numpy_array_use_numpyB64` (paramètre vivant, décrit seulement dans le bloc mort retiré) documenté dans Args d'Encoder, vérifié par sonde (True : numpyB64 compressé ; False : numpy.ndarray + bytearray, 533 457 octets pour 400 000).
 
 ## DAT-11, seconde relecture (Superviseur relevé + relecteur frais, 21 h) : corrections

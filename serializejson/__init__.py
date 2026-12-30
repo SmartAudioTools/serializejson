@@ -50,7 +50,8 @@ except ModuleNotFoundError:
 try:
     __version__ = importlib_metadata.version("serializejson")
 except Exception:  # pas KeyboardInterrupt [API-9]
-    pass
+    # sources importées sans métadonnées d'installation [API-12]
+    __version__ = "0+unknown"
 import builtins
 import os
 import sys
@@ -2111,20 +2112,10 @@ class Encoder(rapidjson.Encoder):
                         new_key = f"b'{key.decode('ascii_printables')}'"
                     except Exception:  # pas KeyboardInterrupt [API-9]
                         new_key = f"b64'{b64encode(key).decode('ascii')}'"
-                elif type_key is tuple:
-                    key = list(key)
                 if new_key is None:
-                    new_key = rapidjson.dumps(
-                        key,
-                        default=self._default_one_line,
-                        ensure_ascii=self.ensure_ascii,
-                        sort_keys=self.sort_keys,
-                        bytes_mode=self.bytes_mode,
-                        number_mode=rapidjson.NM_NATIVE,
-                        iterable_mode=rapidjson.IM_ONLY_LISTS,
-                        # mapping_mode=rapidjson.MM_ONLY_DICTS
-                        # **self.kargs
-                    )
+                    # par la classe : l'instance porte _cle_json = None quand
+                    # l'écriture native est désactivée (sort_keys...)
+                    new_key = Encoder._cle_json(self, key)
                 init_dict[new_key] = value
             return d
         # if type(inst) is OrderedDict :
@@ -2296,7 +2287,7 @@ class Encoder(rapidjson.Encoder):
 
     def _cle_json(self, key):
         # encodage d'une clé de dict non portée par le C (tuple, frozenset,
-        # float non fini, objet...), à l'IDENTIQUE du repli de
+        # float non fini, objet...), partagé avec le repli python de
         # _dict_from_instance : tuple aplati en liste, puis dumps une-ligne
         if type(key) is tuple:
             key = list(key)
