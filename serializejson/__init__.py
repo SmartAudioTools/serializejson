@@ -1426,10 +1426,13 @@ class Encoder(rapidjson.Encoder):
         if self.__dict__.get("_append_a_ranger"):
             self._termine_append()
 
-    def _termine_append(self):
+    def _termine_append(self, leve=False):
         # termine le json d'un append resté ouvert sans close(). Ne ferme fp
         # que si l'encodeur l'a ouvert lui-même (append vers un chemin) : un
-        # fichier fourni par l'appelant reste le sien. Rien ne sort d'ici.
+        # fichier fourni par l'appelant reste le sien. Rien ne sort d'ici,
+        # sauf, avec leve=True (append vers une autre cible), une liste qui
+        # n'a pas pu s'écrire ; un index impossible reste un avertissement.
+        ecrit = False
         try:
             _appends_ouverts.discard(self)
             fp = self.__dict__.get("fp")
@@ -1448,6 +1451,7 @@ class Encoder(rapidjson.Encoder):
             except BaseException:
                 self._append_desarme()
                 raise
+            ecrit = True
             self._append_fd = None
             if self._append_a_ranger:
                 self._index_apres_append()
@@ -1456,6 +1460,8 @@ class Encoder(rapidjson.Encoder):
                 if fp is not None:
                     fp.close()
         except Exception as e:
+            if leve and not ecrit:
+                raise
             try:
                 warnings.warn("serializejson: append vers %r non terminé "
                               "(%s) ; appeler close()" % (self._append_pour, e),
@@ -1472,6 +1478,27 @@ class Encoder(rapidjson.Encoder):
         self._append_a_ranger = False
         self._append_fd = None
         self._index_append_oublie()
+
+    # racine des chemins composés par _get_path : « root[3] » le temps d'écrire
+    # le maillon 3, None si son rang est inconnu
+    _append_maillon = None  # rang du maillon en cours d'écriture, -1 inconnu
+    _append_ref_relatif = False
+
+    def _chemin_ref(self, path_id):
+        # chemin d'un objet déjà écrit, connu du C ; rang du maillon inconnu :
+        # il faudra recomposer, comme pour les $ref que le C écrit lui-même
+        if self._append_maillon == -1:
+            self.__dict__["_append_ref_relatif"] = True
+        return self.json_path_from_id(path_id)
+
+    def _append_ecrit(self, obj, rang, **args):
+        # un maillon : __call__, son rang connu des chemins composés en python
+        d = self.__dict__
+        d["_append_maillon"] = rang
+        try:
+            self.__call__(obj, **args)
+        finally:
+            d["_append_maillon"] = None
 
     def _append_reset(self):
         # la liste en cours d'append est abandonnée : ni tampon, ni rang, ni
@@ -1595,7 +1622,16 @@ class Encoder(rapidjson.Encoder):
         # la liste se poursuit tant qu'on ajoute au MÊME fichier : c'est ce
         # qui permet de tenir le rang des maillons, donc leur index, sans
         # relire le document — changer de cible repart de zéro
-        suite = self._append_pour is file
+        # (un chemin égal ne compte que liste ouverte : une fois refermée, le
+        # fichier a pu être remplacé, son rang se redemande)
+        suite = self._append_pour is file or (
+            type(file) is str and self._append_a_ranger
+            and file == self._append_pour
+            and self._chemin_index(file) == self._append_chemin)
+        if not suite and self._append_a_ranger:
+            # la liste précédente se termine avant que l'écrivain ne change
+            # de fichier : son crochet et ses derniers maillons y dorment
+            self._termine_append(leve=True)
         reprise = self._append_fd is not None and suite
         if reprise:
             # le tampon C tient la liste ouverte : le crochet fermant y dort
@@ -1613,7 +1649,7 @@ class Encoder(rapidjson.Encoder):
             self.fp = fp
             if not ouvert and isinstance(file, (str, bytes, os.PathLike)):
                 self._fp_a_nous = fp
-            if not suite:
+            if not suite or vide:
                 self._append_pour = file
                 self._append_chemin = self._chemin_index(file) or \
                     self._chemin_index(fp)
@@ -1644,8 +1680,9 @@ class Encoder(rapidjson.Encoder):
             # l'ancienne voie, décalage d'indentation compris. Les positions
             # relevées ne seraient pas celles du fichier : pas d'index tenu
             d["_append_index_tenu"] = False
-            self.__call__(obj, fp=_wrap_append_indent(fp, self.indent),
-                          append=(rang, b"", b"", 0))
+            self._append_ecrit(obj, rang,
+                               fp=_wrap_append_indent(fp, self.indent),
+                               append=(rang, b"", b"", 0))
             _close_for_append(fp, self.indent)
         else:
             # le maillon est indenté d'un cran de plus que le document, et
@@ -1661,13 +1698,23 @@ class Encoder(rapidjson.Encoder):
             debut = b"" if not reprise else b"," if plat else \
                 b",\n" + _append_indent_unit(self.indent).encode()
             fin = (b"]", 0) if plat else (b"\n]", 1)
-            self.__call__(obj, fp=fp, chunk_size=self.chunk_size, fd=fd,
-                          blocking_write=self.disk_write_mode == "blocking",
-                          index_threshold=(self.index_threshold
-                                           if self._append_index_tenu else 0),
-                          append=(rang, debut) + fin)
+            if rang < 0:
+                d["_append_ref_relatif"] = False
+            # _append_ecrit déplié : réemballer les arguments se paierait à
+            # chaque maillon
+            d["_append_maillon"] = rang
+            try:
+                self.__call__(
+                    obj, fp=fp, chunk_size=self.chunk_size, fd=fd,
+                    blocking_write=self.disk_write_mode == "blocking",
+                    index_threshold=(self.index_threshold
+                                     if self._append_index_tenu else 0),
+                    append=(rang, debut) + fin)
+            finally:
+                d["_append_maillon"] = None
             d["_append_fd"] = fd
-            if rang < 0 and self._ref_impossible():
+            if rang < 0 and (self._append_ref_relatif
+                             or self._ref_impossible()):
                 # ce maillon porte un doublon ou un cycle, et ses « $ref » ont
                 # été composés sans savoir où il tombe dans la liste : ils
                 # désignent le maillon, quand la relecture les cherche depuis
@@ -1682,10 +1729,10 @@ class Encoder(rapidjson.Encoder):
                 d["_append_rang"] = combien - 1
                 fp.truncate(depart)
                 fp.seek(depart)
-                self.__call__(obj, fp=fp, chunk_size=self.chunk_size, fd=fd,
-                              blocking_write=self.disk_write_mode == "blocking",
-                              index_threshold=0,
-                              append=(self._append_rang, b"") + fin)
+                self._append_ecrit(
+                    obj, combien - 1, fp=fp, chunk_size=self.chunk_size, fd=fd,
+                    blocking_write=self.disk_write_mode == "blocking",
+                    index_threshold=0, append=(combien - 1, b"") + fin)
                 d["_append_fd"] = fd
         if self._append_rang is not None:
             d["_append_rang"] = self._append_rang + 1
@@ -1740,7 +1787,7 @@ class Encoder(rapidjson.Encoder):
                         inst, already_explored=set([id(locals())])
                     )
                 else:
-                    path = self.json_path_from_id(path_id)
+                    path = self._chemin_ref(path_id)
                 if path is not None:
                     return rapidjson.RawString(
                         f'{{"$ref": "{self._echappe_chemin_ref(path)}"}}')
@@ -1782,7 +1829,7 @@ class Encoder(rapidjson.Encoder):
                     inst.obj, already_explored=set([id(inst.__dict__)])
                 )
             else:
-                path = self.json_path_from_id(path_id)
+                path = self._chemin_ref(path_id)
             if path is None:
                 raise _reference_hors_document(inst)
             return rapidjson.RawString(
@@ -2357,7 +2404,14 @@ class Encoder(rapidjson.Encoder):
     def _searchSerializedParent(self, obj, already_explored=set(), attribut=None):
         root = self._root
         if obj is root:
-            return [(["root"], False)]
+            rang = self._append_maillon
+            racine = "root" if rang is None else \
+                None if rang < 0 else "root[%d]" % rang
+            if racine is None:
+                # maillon de rang inconnu : même repli que les $ref du C
+                self.__dict__["_append_ref_relatif"] = True
+                racine = "root"
+            return [([racine], False)]
         id_obj = id(obj)
         if id_obj in already_explored:
             return []

@@ -88,3 +88,10 @@ urgence avec les items par ordre décroissant d'urgence ».
     Relevé du Superviseur 30/12 (relecture des corrections DAT-15) : termine() (fini=true puis join) draine la file ;
     sur un fp fermé par l'appelant pendant qu'une tranche est en file, elle part sur le descripteur repris. Course
     préexistante à HEAD, limitée à un appelant qui ferme fp pendant l'écriture. Remède : vider la file sans l'écrire.
+
+[A FAIRE - 30/12/2026] append : une exception au milieu d'un maillon laisse un document illisible, sans erreur ensuite [DAT-21]
+    Trouvé à la relecture d'API-17 (W13), exécuté, préexistant. e.append([d, d], p), puis e.append([d, Boum()], p) dont le
+    __reduce__ lève : le début du maillon est déjà dans le tampon. Les appends suivants et close() réussissent, et le fichier
+    finit en « [ …, [ ,[ … » (JSONDecodeError). Avant API-17, un chemin égal mais d'un autre objet str levait
+    « can append only to serialized lists » au lieu de se taire ; avec le même objet str, le résultat était déjà silencieux.
+    Piste : à l'exception, revenir à la position d'avant le maillon (troncature + tampon jeté), ou refuser la suite.

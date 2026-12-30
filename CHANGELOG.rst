@@ -52,6 +52,10 @@ Unreleased
   of raising "Connection: signal must be a Qt signal"
 * fix: with ``dotdict=True``, a reference to an object written further in the
   document is resolved instead of being left as ``{"$ref": ...}``
+* fix: ``append`` writes the position of the element in every reference: the
+  second Qt object appended with its connections could not be loaded back
+* fix: ``Encoder.append`` to another file completes the list of the previous
+  file, which was left truncated
 * note: ``work_factor`` and ``serializejson.jsonpath`` (json path of a loaded
   object) are reachable but not listed in ``__all__``
 

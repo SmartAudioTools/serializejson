@@ -74,3 +74,18 @@ urgence avec les items par ordre décroissant d'urgence ».
 [FAIT W13 - 30/12/2026] Objet Qt dans une liste : ses propres connexions ne se rechargent pas [API-15]
     Trouvé par W13 en écrivant le test d'API-14, préexistant. loads(dumps([w])) levait « Connection: signal must be a Qt
     signal » : le $ref vers root[0] n'est connu qu'en fin de document. Voir le DONE.
+
+[FAIT W13 - 30/12/2026] append() d'objets Qt connectés : le 2e maillon ne se relit pas [API-16]
+    Trouvé par W13 à la relecture d'API-14/API-15, exécuté, préexistant (même fichier écrit avant et après aec9d9a).
+    Deux serializejson.append(objet_connecté, p) : la connexion du 2e maillon s'écrit root.change['int'] au lieu de
+    root[1].change['int'], et load(p) échoue. 
+
+[FAIT W13 - 30/12/2026] Encoder.append : passer à un autre fichier abandonne la liste précédente [API-17]
+    Trouvé par W13 en testant API-16, exécuté, préexistant (3bce493). e.append(0, a) puis e.append(1, b) sans close() :
+    a.json reste « [\n\t », l'élément est perdu, et close() lève EBADF. Un chemin égal mais d'un autre objet str fait lever
+    « can append only to serialized lists » au 2e append.
+
+[A FAIRE - 30/12/2026] Itération : $ref en argument de construction non résolu [API-18]
+    Trouvé par W13, exécuté, préexistant (3bce493), sans append. load(p, iterator=True) d'une liste dont un élément
+    s'écrit {"cible": …, "lien": {"__class__": …, "__init__": {"$ref": "root[0]['cible']"}}} : le constructeur reçoit le
+    marqueur (TypeError « unexpected keyword argument '$ref' »). load() et loads() de la liste entière sont justes.
