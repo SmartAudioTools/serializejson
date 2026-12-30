@@ -1719,14 +1719,35 @@ sj_decode_cle_ref(const char* u8, Py_ssize_t lg)
 // Rend une référence FORTE, ou nullptr SANS erreur posée (chemin hors
 // grammaire, navigation en échec) : l'appelant retombe sur la voie python,
 // qui porte les messages d'erreur et les cas exotiques.
-// `en_lecture` : le document se lit encore, un dict qui porte "__class__"
+// dict écrit en enveloppe {"__class__": "dict", ...} : une clé non-str, ou une
+// clé réservée. Sinon ses clés sont écrites telles quelles. Encore ouverte et
+// décodée au fil (envState 7), sa clé non-str peut rester à lire [DAT-29]
+static bool
+sj_cles_encodees(PyObject* dict, const std::vector<HandlerContext>* pile)
+{
+    if (pile != nullptr)
+        for (const HandlerContext& niveau : *pile)
+            if (niveau.object == dict && niveau.envState == 7)
+                return true;
+    PyObject *key, *value;
+    Py_ssize_t pos = 0;
+    while (PyDict_Next(dict, &pos, &key, &value))
+        if (!PyUnicode_Check(key)
+            || PyUnicode_CompareWithASCIIString(key, "__class__") == 0
+            || PyUnicode_CompareWithASCIIString(key, "$ref") == 0)
+            return true;
+    return false;
+}
+
+
+// `pile` : le document se lit encore (niveaux ouverts), un dict qui porte "__class__"
 // peut être une ENVELOPPE pas encore convertie. Ses clés sont alors les
 // graphies ÉCRITES ("2" pour l'entier 2, "'2'" pour la chaîne) : seul le
 // texte du chemin les désigne, la clé décodée tomberait sur une autre. Si
 // les deux existent, le renvoi attend la fin du document [DAT-22]
 static PyObject*
 sj_resolve_ref_path(const char* path, Py_ssize_t length, PyObject* root,
-                    bool en_lecture)
+                    const std::vector<HandlerContext>* pile)
 {
     const char* p = path;
     const char* end = path + length;
@@ -1737,7 +1758,7 @@ sj_resolve_ref_path(const char* path, Py_ssize_t length, PyObject* root,
     Py_INCREF(current);
     while (p < end) {
         PyObject* next = nullptr;
-        const bool enveloppe = en_lecture && PyDict_CheckExact(current)
+        const bool enveloppe = pile != nullptr && PyDict_CheckExact(current)
             && PyDict_GetItem(current, class_key_name) != nullptr;
         if (*p == '.') {
             const char* start = ++p;
@@ -1853,6 +1874,17 @@ sj_resolve_ref_path(const char* path, Py_ssize_t length, PyObject* root,
                     PyObject* decodee = sj_decode_cle_ref(k, n);
                     if (decodee != nullptr) {
                         trouve = PyDict_GetItem(current, decodee); // empruntée
+                        // "a" et "'a'" coexistent : ['\'a\''] n'est la graphie
+                        // de "a" que dans une enveloppe [DAT-29]
+                        if (trouve != nullptr && !enveloppe
+                            && PyUnicode_Check(decodee)) {
+                            PyObject* brute = PyUnicode_FromStringAndSize(k, n);
+                            PyObject* exacte = brute == nullptr ? nullptr
+                                : PyDict_GetItem(current, brute);
+                            if (exacte != nullptr && !sj_cles_encodees(current, pile))
+                                trouve = exacte;
+                            Py_XDECREF(brute);
+                        }
                         Py_XINCREF(trouve);
                         Py_DECREF(decodee);
                     }
@@ -1954,7 +1986,7 @@ resolve_ref_path_fn(PyObject* Py_UNUSED(self), PyObject* args)
     if (path == nullptr)
         return nullptr;
     PyObject* resolved = sj_resolve_ref_path(path, path_length, root,
-                                             false);
+                                             nullptr);
     if (resolved == nullptr)
         Py_RETURN_NONE;
     return resolved;
@@ -2966,15 +2998,15 @@ struct PyHandler {
     PyObject* SuitChemin(const char* str, Py_ssize_t length) {
         const size_t lg = refPrefixe.size();
         if (lg == 0 || length < 4 || (length > 4 && str[4] != '['))
-            return sj_resolve_ref_path(str, length, rootObject, true);
+            return sj_resolve_ref_path(str, length, rootObject, &stack);
         if (length > 5 && str[5] == '\'')
-            return sj_resolve_ref_path(str, length, rootObject, true);
+            return sj_resolve_ref_path(str, length, rootObject, &stack);
         if ((size_t) length < lg || memcmp(str, refPrefixe.data(), lg) != 0)
             return nullptr;
         std::string relatif("root");
         relatif.append(str + lg, (size_t) length - lg);
         return sj_resolve_ref_path(relatif.data(), (Py_ssize_t) relatif.size(),
-                                   rootObject, true);
+                                   rootObject, &stack);
     }
 
     // résolution directe d'un chemin $ref depuis le tampon de parse, sans

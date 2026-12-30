@@ -128,3 +128,12 @@ urgence avec les items par ordre décroissant d'urgence ».
     "'builtin_function_or_method' object is not subscriptable" : le renvoi root[0]['[1,2]'][0].__new__[0] échoue dans
     from_name. Le fichier est écrit sans avertissement. Même document à clé str, int ou bytes : relu juste.
     Piste : from_name doit traiter .__new__ d'un tuple déjà construit comme le tuple lui-même.
+
+[FAIT W13 - 30/12/2026] Clés texte "a" et "'a'" dans un même dict : loads() rend un autre objet en silence [DAT-29]
+    Corrigé à la LECTURE, format inchangé : Notes/DONE/2026-12-30 - Cles a apostrophes.md
+    Trouvé par le Superviseur, exécuté (3.13), préexistant. y = [1] ; loads(dumps([{"a": [0], "'a'": y, "z": y}])) : z
+    vaut [0] au lieu de [1]. Idem "2" et "'2'". Un document déjà écrit doit garder son sens.
+
+[A FAIRE - 30/12/2026] Même objet deux fois en argument d'un constructeur : document illisible [DAT-30]
+    Trouvé par le Superviseur, exécuté (3.13), préexistant. __reduce__ = (L, (a, a)) : loads(dumps([L(a, a)])) lève
+    TypeError "'L' object is not subscriptable" ; le renvoi est root[0].__init__[0]. Écrit sans avertissement.

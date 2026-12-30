@@ -1372,6 +1372,13 @@ class RenvoiAmbigu(Exception):
     à la fin du document. Même règle que sj_resolve_ref_path [DAT-22]"""
 
 
+def _cles_encodees(dic):
+    # dict écrit en enveloppe {"__class__": "dict", ...} ; sinon ses clés sont
+    # écrites telles quelles (miroir de sj_cles_encodees) [DAT-29]
+    return ("__class__" in dic or "$ref" in dic
+            or not all(isinstance(cle, str) for cle in dic))
+
+
 def from_name(path, accept_dict_as_object=False, materialize=None, **variables):
     """Voir `_from_name` ; relit aussi les chemins de l'ANCIENNE grammaire.
 
@@ -1561,6 +1568,9 @@ def _from_name(path, accept_dict_as_object=False, materialize=None, **variables)
                                 if (materialize is not None
                                         and "__class__" in current):
                                     raise RenvoiAmbigu(path)
+                                if (type(cle) is str and key in current
+                                        and not _cles_encodees(current)):
+                                    cle = key
                                 current = current[cle]
                             else:
                                 current = current[key]

@@ -75,6 +75,8 @@ Unreleased
   A ``$ref`` to another element of the list now raises ``ValueError``.
   ``loads(dotdict=True)`` had the same wrong object with keys like ``2`` and
   ``"2"`` in one dict
+* fix: a ``$ref`` to the key ``"'a'"`` gave the value of ``"a"`` when a dict had
+  both keys. The format is unchanged, existing documents now load correctly
 * note: ``work_factor`` and ``serializejson.jsonpath`` (json path of a loaded
   object) are reachable but not listed in ``__all__``
 
