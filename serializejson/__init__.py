@@ -129,6 +129,7 @@ _SANS_FILS = sys.platform == "emscripten"
 #        authorized_classes.add(elt)
 
 from .tools import (
+    RefEnAttente,
     getstate,
     setstate,
     instance,
@@ -3189,7 +3190,10 @@ class Decoder(rapidjson.Decoder):
                     # objet pas encore recréé : créé par anticipation
                     return self._materialize(inst_potential)
                 return inst_potential
+            inst["$ref"] = RefEnAttente(inst["$ref"])
             self.duplicates_to_replace.append(inst)
+            # jamais en dotdict : une copie ne serait pas remplacée
+            return inst
         elif self._class_from_attributes_names:
             class_from_attributes_names = self._class_from_attributes_names
             attributes_tuple = tuple(sorted(inst))
@@ -3271,15 +3275,18 @@ class Decoder(rapidjson.Decoder):
             })
         return inst
 
-    def _resolve_duplicates(self, loaded):
+    def _resolve_duplicates(self, loaded, externes={}):
         # on restaure les doublons qu'on n'a pas pu restaurer pendant la
         # deserialisation (references en avant, ou json commencant par une
         # liste pour lequel root n'est pas connu pendant le parse) — appelée
         # par le C quand duplicates_to_replace n'est pas vide
         # cible de chaque marqueur {"$ref": ...}, en suivant les eventuelles
-        # chaines de $ref pointant sur d'autres marqueurs
-        placeholders = {}
+        # chaines de $ref pointant sur d'autres marqueurs. `externes` : cibles
+        # déjà chargées par l'index, hors de la tranche lue
+        placeholders = dict(externes)
         for placeholder in self.duplicates_to_replace:
+            if id(placeholder) in externes:
+                continue
             # résolveur C d'abord (grammaire de l'encodeur) ; from_name en
             # repli — une cible ne peut pas être None, l'ambiguïté est nulle
             referenced = rapidjson._resolve_ref_path(placeholder["$ref"],
@@ -3306,6 +3313,14 @@ class Decoder(rapidjson.Decoder):
         # l'arbre charge — deterministe, au lieu de gc.collect() suivi d'un
         # gc.get_referrers() par marqueur (couteux : tout le tas a chaque fois)
         _replace_ref_placeholders(loaded, placeholders)
+        # états qu'un __setstate__ n'a pas pu appliquer sans leurs cibles
+        # (attend_ref), dans l'ordre du document
+        for placeholder in self.duplicates_to_replace:
+            attente = placeholder["$ref"].attente
+            if attente is not None:
+                inst, state = attente
+                inst.__setstate__({key: placeholders.get(id(value), value)
+                                   for key, value in state.items()})
         return loaded
 
     def __iter__(self):
@@ -3667,7 +3682,9 @@ class Decoder(rapidjson.Decoder):
             for marqueur in self.duplicates_to_replace:
                 interne = indexation._sous_chemin(marqueur["$ref"], prefixe)
                 if interne is not None:
-                    marqueur["$ref"] = "root" + interne
+                    ref = RefEnAttente("root" + interne)
+                    ref.attente = marqueur["$ref"].attente
+                    marqueur["$ref"] = ref
             loaded = self._resolve_duplicates(loaded)
         self._ref_rang += 1
         return loaded
@@ -4172,7 +4189,7 @@ def _replace_ref_placeholders(root, placeholders):
             continue
         visited.add(id_node)
         type_node = type(node)
-        if type_node is dict:
+        if type_node is dict or type_node is dotdict:
             for key, value in node.items():
                 replacement = placeholders.get(id(value))
                 if replacement is not None:

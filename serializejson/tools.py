@@ -1205,6 +1205,28 @@ def const(self):
     # raise ValueError(f"{self} : {value} don't seems to be a const value")
 
 
+class RefEnAttente(str):
+    """Path of a ``{"$ref": ...}`` whose target is not known yet, replaced at
+    the end of the document. A type of its own: a dict of the user may look the
+    same. The marker itself stays a plain dict, as every reader expects."""
+
+    attente = None  # (inst, state) posé par attend_ref
+
+
+def attend_ref(inst, state):
+    """Whether `state` holds a `$ref` that can only be resolved at the end of
+    the document. ``inst.__setstate__`` is then called again once it is: for a
+    ``__setstate__`` that uses its values at once instead of storing them."""
+    for value in state.values():
+        ref = value.get("$ref") if type(value) is dict else None
+        if type(ref) is RefEnAttente:
+            # portée par le marqueur, l'attente disparaît avec lui si le
+            # chargement échoue
+            ref.attente = (inst, state)
+            return True
+    return False
+
+
 # @profile
 def instance(
     __class__=object,

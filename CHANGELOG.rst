@@ -48,6 +48,10 @@ Unreleased
   raises an ``ImportError`` that names the file, instead of failing later
 * fix: under PyQt6, loading a Qt connection that the object's ``__init__`` has
   already made no longer raises ``TypeError``
+* fix: a Qt object stored in a list loads with the connections it holds, instead
+  of raising "Connection: signal must be a Qt signal"
+* fix: with ``dotdict=True``, a reference to an object written further in the
+  document is resolved instead of being left as ``{"$ref": ...}``
 * note: ``work_factor`` and ``serializejson.jsonpath`` (json path of a loaded
   object) are reachable but not listed in ``__all__``
 

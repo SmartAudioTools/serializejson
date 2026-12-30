@@ -36,6 +36,7 @@ if API:
     sys.modules["QtWidgets"] = QtWidgets
 
     from serializejson.tools import (
+        attend_ref,
         setters,
         property_types,
         getstate,
@@ -979,6 +980,8 @@ if API:
             )
 
         def __setstate__(self, state):
+            if attend_ref(self, state):
+                return
             self.signal = state["signal"]
             self.slot = state["slot"]
             # noms et objets venus du json : un SIGNAL Qt vers un signal ou

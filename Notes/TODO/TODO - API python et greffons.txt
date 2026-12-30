@@ -70,3 +70,7 @@ urgence avec les items par ordre décroissant d'urgence ».
     PyQt6 « connection is not unique » (méthode simple) ou « connect() failed between … » (méthode décorée Slot, même
     famille de texte qu'un vrai échec) ; le chargement s'arrête là. PySide6 rend un objet Connection sans lever.
     Correctif à choisir sans avaler un vrai échec de connexion ; test sous PyQt6 ET PySide6, avec le compte des appels du slot.
+
+[FAIT W13 - 30/12/2026] Objet Qt dans une liste : ses propres connexions ne se rechargent pas [API-15]
+    Trouvé par W13 en écrivant le test d'API-14, préexistant. loads(dumps([w])) levait « Connection: signal must be a Qt
+    signal » : le $ref vers root[0] n'est connu qu'en fin de document. Voir le DONE.

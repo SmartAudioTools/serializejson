@@ -348,17 +348,13 @@ def _resolveur(decodeur, charge_externe):
 
     def resolve(loaded):
         externes = {}
-        internes = []
         for marqueur in decodeur.duplicates_to_replace:
             cible = marqueur.get("$ref")
             if isinstance(cible, str) and cible.startswith(HORS):
                 externes[id(marqueur)] = charge_externe(cible[len(HORS):])
-            else:
-                internes.append(marqueur)
         if externes:
-            decodeur.duplicates_to_replace = internes
             _replace_ref_placeholders(loaded, externes)
-        return original(decodeur, loaded) if internes else loaded
+        return original(decodeur, loaded, externes)
 
     return resolve
 
