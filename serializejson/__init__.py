@@ -3157,15 +3157,18 @@ class Decoder(rapidjson.Decoder):
             )
         if keys is not None:
             if ancestor is None and not keys:
-                if self._live_root is not None:
-                    return self._live_root
+                live = self._live_root
+                if live is not None and not (
+                    type(live) is cls and _conteneur_plein(live)
+                ):
+                    return live
             else:
                 live = self._live_root if ancestor is None else ancestor
                 for key in keys:
                     if live is None:
                         break
                     live = _descend(live, key)
-                if type(live) is cls and (
+                if type(live) is cls and not _conteneur_plein(live) and (
                     not self.updatableClassStrs
                     or class_str in self.updatableClassStrs
                 ) and self._reconcile(live, args, slot):
@@ -3381,12 +3384,15 @@ class Decoder(rapidjson.Decoder):
         if class_str is not None:
             if self._updating:
                 if class_str in self.updatableClassStrs:
-                    ancestor = self.ancestors[-1]
-                    self.node_has_descendants_to_recreate.add(ancestor)
+                    # tous les niveaux ouverts, pas le seul parent : un dict
+                    # intermédiaire arrêtait la recréation [DAT-36]
+                    self.node_has_descendants_to_recreate.update(self.ancestors)
                 else:
-                    return self._exploreDictToReCreateObjects(
-                        inst
-                    )  # idealement faudrait pouvoir eviter d'explorer, et aller directement rédydrater les descendant , le problème c'est que l'hydrattation n'est pas in place et les objet qui les contiennent de vont pas avoir leur champs mis à jour ... ex dans une liste
+                    recree = self._exploreDictToReCreateObjects(inst)
+                    if type(recree) is dict and "__class__" in recree:
+                        # vrai dict ayant cette clé, pas une enveloppe
+                        self._dicts_recrees[id(recree)] = recree
+                    return recree  # idealement faudrait pouvoir eviter d'explorer, et aller directement rédydrater les descendant , le problème c'est que l'hydrattation n'est pas in place et les objet qui les contiennent de vont pas avoir leur champs mis à jour ... ex dans une liste
             else:
                 return self._inst_from_dict(inst)
         # pour reconnaissant d'objet juste à partir des attributes
@@ -3405,7 +3411,8 @@ class Decoder(rapidjson.Decoder):
                 else:
                     if inst is inst_potential:
                         raise Exception('{"$ref": "%s"} pointing to himself' % inst["$ref"])
-                    if type(inst_potential) is dict and "__class__" in inst_potential:
+                    if (type(inst_potential) is dict and "__class__" in inst_potential
+                            and not (self._updating and id(inst_potential) in self._dicts_recrees)):
                         # objet pas encore recréé : créé par anticipation
                         return self._materialize(inst_potential)
                     return inst_potential
@@ -3431,8 +3438,9 @@ class Decoder(rapidjson.Decoder):
             if recognized:
                 if self._updating:
                     if inst["__class__"] in self.updatableClassStrs:
-                        ancestor = self.ancestors[-1]
-                        self.node_has_descendants_to_recreate.add(ancestor)
+                        # tous les niveaux ouverts, pas le seul parent : un dict
+                        # intermédiaire arrêtait la recréation [DAT-36]
+                        self.node_has_descendants_to_recreate.update(self.ancestors)
                     else:
                         # idealement faudrait pouvoir eviter d'explorer, et aller directement rédydrater les descendant , le problème c'est que l'hydrattation n'est pas in place et les objet qui les contiennent de vont pas avoir leur champs mis à jour ... ex dans une liste
                         return self._exploreDictToReCreateObjects(inst)
@@ -3468,6 +3476,7 @@ class Decoder(rapidjson.Decoder):
         self.ancestors = deque()
         self.ancestors.append(None)
         self.node_has_descendants_to_recreate = set()
+        self._dicts_recrees = {}   # {id: dict}, dicts à clé "__class__"
         loaded_dict = rapidjson.Decoder._decode(
             self, json, chunk_size=self.chunk_size
         )
@@ -3477,6 +3486,7 @@ class Decoder(rapidjson.Decoder):
         del self.duplicates_to_replace
         del self.ancestors
         del self.node_has_descendants_to_recreate
+        del self._dicts_recrees
         self._updating = False
         return obj
 
@@ -3503,13 +3513,15 @@ class Decoder(rapidjson.Decoder):
         # chaines de $ref pointant sur d'autres marqueurs. `externes` : cibles
         # déjà chargées par l'index, hors de la tranche lue
         placeholders = dict(externes)
+        # arguments écrits des objets construits, laissés par le C [DAT-30]
+        arguments = self.__dict__.pop("_args_ecrits", None)
         for placeholder in self.duplicates_to_replace:
             if id(placeholder) in externes:
                 continue
             # résolveur C d'abord (grammaire de l'encodeur) ; from_name en
             # repli — une cible ne peut pas être None, l'ambiguïté est nulle
             referenced = rapidjson._resolve_ref_path(placeholder["$ref"],
-                                                     loaded)
+                                                     loaded, arguments, self)
             if referenced is None:
                 referenced = from_name(
                     placeholder["$ref"], accept_dict_as_object=True,
@@ -3784,6 +3796,8 @@ class Decoder(rapidjson.Decoder):
         return loaded_node  # replace
 
     def _exploreDictToReCreateObjects(self, loaded_node):
+        if id(loaded_node) in self._dicts_recrees:
+            return loaded_node
         if id(loaded_node) in self.node_has_descendants_to_recreate:
             for key, value in loaded_node.items():
                 if isinstance(value, dict):  # and "__class__" in value
@@ -5003,6 +5017,17 @@ class _UpdatableClasses(set):
 
 _ABSENT = object()
 _noms_arguments_cache = {}
+
+
+def _conteneur_plein(live):
+    # dérivé de dict, de list ou de deque qui a des éléments : jamais adopté
+    # (règle et raison : SjConteneurPlein, rapidjson.cpp) [DAT-34]
+    # taille réelle, comme le C, même si la classe redéfinit __len__
+    if isinstance(live, dict):
+        return dict.__len__(live) > 0
+    if isinstance(live, list):
+        return list.__len__(live) > 0
+    return isinstance(live, deque) and len(live) > 0
 
 
 def _noms_arguments(cls):

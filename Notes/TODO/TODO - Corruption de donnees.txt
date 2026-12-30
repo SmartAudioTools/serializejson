@@ -123,7 +123,8 @@ urgence avec les items par ordre décroissant d'urgence ».
     Trouvé en corrigeant API-18, préexistant : le chemin, écrit depuis la racine du fichier, était suivi depuis l'élément.
     Aussi loads(dotdict=True) : clés 2 et "2" d'un même dict confondues pendant la lecture.
 
-[A FAIRE - 30/12/2026] Dict à clé tuple : document valide illisible si un renvoi vise l'intérieur d'un tuple [DAT-28]
+[FAIT W13 - 30/12/2026] Dict à clé tuple : document valide illisible si un renvoi vise l'intérieur d'un tuple [DAT-28]
+    Notes/DONE/2026-12-30 - Renvois vers des arguments.md
     Trouvé par W13 au fuzz, exécuté (3.13), préexistant. x = [1] ; loads(dumps([{(1, 2): [(x,), x]}])) lève TypeError
     "'builtin_function_or_method' object is not subscriptable" : le renvoi root[0]['[1,2]'][0].__new__[0] échoue dans
     from_name. Le fichier est écrit sans avertissement. Même document à clé str, int ou bytes : relu juste.
@@ -134,7 +135,8 @@ urgence avec les items par ordre décroissant d'urgence ».
     Trouvé par le Superviseur, exécuté (3.13), préexistant. y = [1] ; loads(dumps([{"a": [0], "'a'": y, "z": y}])) : z
     vaut [0] au lieu de [1]. Idem "2" et "'2'". Un document déjà écrit doit garder son sens.
 
-[A FAIRE - 30/12/2026] Même objet deux fois en argument d'un constructeur : document illisible [DAT-30]
+[FAIT W13 - 30/12/2026] Même objet deux fois en argument d'un constructeur : document illisible [DAT-30]
+    Notes/DONE/2026-12-30 - Renvois vers des arguments.md
     Trouvé par le Superviseur, exécuté (3.13), préexistant. __reduce__ = (L, (a, a)) : loads(dumps([L(a, a)])) lève
     TypeError "'L' object is not subscriptable" ; le renvoi est root[0].__init__[0]. Écrit sans avertissement.
 
@@ -142,16 +144,19 @@ urgence avec les items par ordre décroissant d'urgence ».
     Notes/DONE/2026-12-30 - Derives de dict et list.md
     Trouvé par le Superviseur, exécuté (3.13), préexistant. class D(dict) ; dumps(D(a=1)) écrivait {"__class__":"…D"}.
 
-[A FAIRE - 30/12/2026] Clé "__class__" d'un dict partagé : le second exemplaire est un autre objet, en silence [DAT-32]
+[FAIT W13 - 30/12/2026] Clé "__class__" d'un dict partagé : le second exemplaire est un autre objet, en silence [DAT-32]
+    Notes/DONE/2026-12-30 - Renvois vers des arguments.md
     Trouvé par le Superviseur, exécuté (3.13), préexistant. d = {"__class__": [3], "a": [2]} ;
     loads(dumps({"x": d, "y": d})) rend y = [3]. [d, d] : faux par défaut, juste avec rehydrate=False.
 
-[A FAIRE - 30/12/2026] defaultdict imbriqué : default_factory perdu et clé "$ref" en trop, en silence [DAT-33]
+[FAIT W13 - 30/12/2026] defaultdict imbriqué : default_factory perdu et clé "$ref" en trop, en silence [DAT-33]
+    Notes/DONE/2026-12-30 - Renvois vers des arguments.md
     Trouvé par le Superviseur, exécuté (3.13), préexistant. y = [1] ;
     [defaultdict(list, {"k": y, "t": defaultdict(list, {"m": y})})] : l'intérieur revient avec default_factory = None et
     une clé "$ref": "root[0].__init__". Juste si le defaultdict est la racine.
 
-[A FAIRE - 30/12/2026] Dérivé de dict ayant une clé et un attribut de même nom, tous deux partagés [DAT-34]
+[FAIT W13 - 30/12/2026] Dérivé de dict ayant une clé et un attribut de même nom, tous deux partagés [DAT-34]
+    Notes/DONE/2026-12-30 - Renvois vers des arguments.md
     Trouvé par W13, exécuté (3.13). root[0].x rend la clé au lieu de l'attribut : sj_resolve_ref_path teste
     PyDict_Check, il faut PyDict_CheckExact. Changement de C : à joindre au lot DAT-30.
     Même lot : par défaut (rehydrate), un dérivé de dict, list ou OrderedDict vivant (obj=) est remplacé par un objet
@@ -167,3 +172,34 @@ urgence avec les items par ordre décroissant d'urgence ».
     Trouvé par le Superviseur, exécuté (3.13), préexistant. o.c = o.d = D(a=1) : TypeError « unhashable » dans
     _exploreToUpdate (la "__class__" du noeud déjà visité est devenue l'instance). Classe à __getnewargs__ : attribut
     "__new__" en trop, en silence.
+    Fuzz de W13 (fzo.py, 3000 documents, après le lot DAT-30, objets modifiables) : 225 faux et 481 erreurs restants.
+    Vus : objet sous les arguments d'un objet modifiable, resté un dict ;
+    un document juste avant ce lot par accident donne maintenant TypeError (graine 2, n° 1438).
+    Deux formes minimales, en silence (Superviseur, exécuté, rehydrate=False + updatables_classes, obj=A()) :
+    a) A().v = [{"__class__": d}, M(d)], d = {"x": 6} : M._v contient {"$ref": "root.v[0][''__class__'']"}
+       (AttributeError avant le lot DAT-30).
+    b) m = M(DQ([4]), 1) ; A().v = [m, m] : M._v[0] reste le dict brut {"__class__": "__main__.DQ", ...} (préexistant).
+
+[A FAIRE - 30/12/2026] Mise à jour (obj=) : dérivé de Counter relu dans un vivant vide, contenu perdu en silence [DAT-37]
+    Trouvé à la relecture de DAT-34 (W13), exécuté (3.13), préexistant. class C(Counter) : loads(dumps(C("bc")), obj=C())
+    rend C() vide. À la racine : toujours. En attribut : avec rehydrate=False seulement (juste avec rehydrate=True).
+
+[A FAIRE - 30/12/2026] Dict à clé tuple et clé "__init__" ou "__new__" : document illisible si la clé tuple est visée [DAT-38]
+    Trouvé par W13 (fuzz du lot DAT-30), exécuté (3.13), préexistant. L = [1] ; loads(dumps([{(1,2): L, "__init__": L}])) :
+    « root[0].[1,2] is not a valid path in json ». Le chemin est écrit « .[1,2] » au lieu de « ['[1,2]'] », la forme
+    écrite sans ces clés et bien relue. Piste : corriger l'écrivain, et accepter « .[ » en lecture pour les documents
+    déjà écrits.
+
+[A FAIRE - 30/12/2026] Argument unique qui est un dict ayant une clé "__class__" : relu comme arguments nommés [DAT-39]
+    Trouvé par W13 (fuzz du lot DAT-30), exécuté (3.13), préexistant. M({"__class__": 3, "a": 1}) avec __reduce__ :
+    TypeError (argument inattendu). Le dict est écrit en enveloppe {"__class__":"dict","'__class__'":…}, que la lecture
+    prend pour des arguments nommés.
+
+[A FAIRE - 30/12/2026] obj= : objet partagé relu en deux exemplaires, ou argument imbriqué de même classe faux [DAT-40]
+    Trouvé par W13 (relecture et fuzz du lot DAT-30), exécuté (3.13), préexistant, rehydrate=True.
+    1) K(K(0)) avec attribut, relu dans une copie de lui-même : K(K(K(0))), en silence, 300 fois sur 300 : le vivant
+       est adopté pour l'objet intérieur, puis pour l'extérieur.
+    2) [dd, Plus([(od,"x"),[dd]])] relu dans une copie : dd n'est plus le même objet aux deux places. Cause probable,
+       non prouvée : arguments comparés par égalité, l'ancien vivant est gardé.
+    Depuis le lot DAT-30, 1 document sur 40000 environ passe de juste à « partage perdu » (Superviseur, exécuté) ;
+    document dans serializejson_essais/equipe/w13/dat40_partage_perdu.txt.

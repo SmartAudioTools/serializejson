@@ -104,3 +104,7 @@ urgence avec les items par ordre décroissant d'urgence ».
     Trouvé à la relecture d'API-18 (W13), exécuté, préexistant. Après un constructeur en erreur ou une classe non
     autorisée, le next() suivant lève StopIteration : qui capte l'erreur et continue perd les éléments restants sans le
     savoir. Piste : reprendre à l'élément suivant, ou relever la même erreur.
+
+[A FAIRE - 30/12/2026] load(Path, iterator=True) refusé [API-22]
+    Trouvé par W13 en écrivant un test, exécuté, préexistant. « not yet able to load_iter on <class PosixPath> » ; avec
+    str(chemin), ou sans iterator, la lecture marche.

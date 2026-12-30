@@ -1774,6 +1774,9 @@ def _getattr(obj, attribut, accept_dict_as_object, materialize=None):
         if attribut == "__init__":
             fabrique = getattr(obj, "default_factory", None)
             return fabrique if fabrique is not None else _ArgumentsVivants(obj)
+        if attribut == "__new__":
+            # arguments de __new__ d'un tuple = le tuple (comme en C) [DAT-28]
+            return obj
         if attribut[:1] == "~":
             # cle virtuelle d'un greffon sur un objet deja construit
             # (root.~windows[0].~children[2]) : son lecteur la rend

@@ -1740,14 +1740,51 @@ sj_cles_encodees(PyObject* dict, const std::vector<HandlerContext>* pile)
 }
 
 
+// un dict qui porte "__class__" est-il une enveloppe pas encore convertie ?
+// Elle l'est à sa fermeture : FERMÉ, ou décodé au fil (envState 7), c'est un
+// vrai dict qui a cette clé. Sauf en mise à jour (obj=), qui garde les
+// enveloppes [DAT-32]
+static bool
+sj_enveloppe_ouverte(PyObject* dict, const std::vector<HandlerContext>& pile,
+                     bool miseAJour)
+{
+    for (const HandlerContext& niveau : pile)
+        if (niveau.object == dict)
+            return niveau.envState != 7;
+    return miseAJour;
+}
+
+
 // `pile` : le document se lit encore (niveaux ouverts), un dict qui porte "__class__"
 // peut être une ENVELOPPE pas encore convertie. Ses clés sont alors les
 // graphies ÉCRITES ("2" pour l'entier 2, "'2'" pour la chaîne) : seul le
 // texte du chemin les désigne, la clé décodée tomberait sur une autre. Si
 // les deux existent, le renvoi attend la fin du document [DAT-22]
+//
+// `args` : {id(objet): (objet, arguments écrits)} des objets déjà construits,
+// ou nullptr. Un chemin « .__init__[0] » y trouve l'argument que l'objet, lui,
+// ne rend pas forcément [DAT-30]
+//
+// `decoder` : décode une clé composée (« [1,2] » d'un tuple, « {...} »), que
+// sj_decode_cle_ref laisse ; nullptr = le chemin n'aboutit pas ici [DAT-28]
+static PyObject*
+sj_arguments_ecrits(PyObject* args, PyObject* objet)   // empruntée ou nullptr
+{
+    if (args == nullptr || !PyDict_Check(args))
+        return nullptr;
+    PyObject* id = PyLong_FromVoidPtr(objet);
+    PyObject* paire = id == nullptr ? nullptr : PyDict_GetItem(args, id);
+    Py_XDECREF(id);
+    if (id == nullptr)
+        PyErr_Clear();
+    return paire == nullptr ? nullptr : PyTuple_GET_ITEM(paire, 1);
+}
+
+
 static PyObject*
 sj_resolve_ref_path(const char* path, Py_ssize_t length, PyObject* root,
-                    const std::vector<HandlerContext>* pile)
+                    const std::vector<HandlerContext>* pile,
+                    PyObject* args, PyObject* decoder, bool miseAJour = false)
 {
     const char* p = path;
     const char* end = path + length;
@@ -1759,7 +1796,8 @@ sj_resolve_ref_path(const char* path, Py_ssize_t length, PyObject* root,
     while (p < end) {
         PyObject* next = nullptr;
         const bool enveloppe = pile != nullptr && PyDict_CheckExact(current)
-            && PyDict_GetItem(current, class_key_name) != nullptr;
+            && PyDict_GetItem(current, class_key_name) != nullptr
+            && sj_enveloppe_ouverte(current, *pile, miseAJour);
         if (*p == '.') {
             const char* start = ++p;
             while (p < end && *p != '.' && *p != '[')
@@ -1780,6 +1818,22 @@ sj_resolve_ref_path(const char* path, Py_ssize_t length, PyObject* root,
                 && !(p - start == 8 && memcmp(start, "__dict__", 8) == 0)) {
                 Py_DECREF(current);
                 return nullptr;
+            }
+            // arguments : dans l'enveloppe encore ouverte (ou clé d'un vrai
+            // dict), sinon ceux gardés d'un objet déjà construit [DAT-30]
+            const bool est_new = p - start == 7
+                && memcmp(start, "__new__", 7) == 0;
+            if (est_new
+                || (p - start == 8 && memcmp(start, "__init__", 8) == 0)) {
+                PyObject* ecrits = PyDict_CheckExact(current)
+                    ? PyDict_GetItem(current,
+                                     est_new ? new_key_name : init_key_name)
+                    : sj_arguments_ecrits(args, current);
+                if (ecrits != nullptr) {
+                    Py_INCREF(ecrits);
+                    Py_SETREF(current, ecrits);
+                    continue;
+                }
             }
             // charge d'une ENVELOPPE d'objet : sur l'objet reconstruit, les
             // arguments de __new__ SONT l'objet (tuple), le niveau est donc
@@ -1805,7 +1859,14 @@ sj_resolve_ref_path(const char* path, Py_ssize_t length, PyObject* root,
                 current = next;
                 continue;
             }
-            if (PyDict_Check(current)) {
+            // un dérivé de dict a des attributs ET des clés : « .x » est
+            // l'attribut, ses clés s'écrivent « .__items__['x'] » [DAT-34]
+            if (PyDict_Check(current) && !PyDict_CheckExact(current)) {
+                next = PyObject_GetAttr(current, key);
+                if (next == nullptr)
+                    PyErr_Clear();
+            }
+            if (next == nullptr && PyDict_Check(current)) {
                 next = PyDict_GetItem(current, key);   // empruntée
                 Py_XINCREF(next);
                 if (next == nullptr && !enveloppe) {
@@ -1891,9 +1952,16 @@ sj_resolve_ref_path(const char* path, Py_ssize_t length, PyObject* root,
                     if (PyErr_Occurred())
                         PyErr_Clear();
                     if (enveloppe && trouve != nullptr) {
+                        // "'__class__'" décodé tombe sur le champ de
+                        // l'enveloppe, qu'aucun chemin ne vise ainsi : seule
+                        // la clé écrite compte [DAT-30]
+                        const bool champ = n == 11
+                            && memcmp(k, "'__class__'", 11) == 0;
                         Py_CLEAR(trouve);
-                        ambigue = true;
-                        return nullptr;
+                        if (!champ) {
+                            ambigue = true;
+                            return nullptr;
+                        }
                     }
                 }
                 if (trouve == nullptr) {
@@ -1905,6 +1973,18 @@ sj_resolve_ref_path(const char* path, Py_ssize_t length, PyObject* root,
                     trouve = PyObject_GetItem(current, key);     // forte
                     if (trouve == nullptr)
                         PyErr_Clear();
+                    if (trouve == nullptr && decoder != nullptr && n > 1
+                        && (*k == '[' || *k == '{') && PyDict_Check(current)) {
+                        PyObject* composee = PyObject_CallMethod(
+                            decoder, "_decode_cle_exotique", "O", key);
+                        if (composee != nullptr) {
+                            trouve = PyDict_GetItem(current, composee);
+                            Py_XINCREF(trouve);
+                            Py_DECREF(composee);
+                        }
+                        if (PyErr_Occurred())
+                            PyErr_Clear();
+                    }
                     Py_DECREF(key);
                 }
                 return trouve;
@@ -1979,14 +2059,16 @@ resolve_ref_path_fn(PyObject* Py_UNUSED(self), PyObject* args)
 {
     PyObject* path_obj;
     PyObject* root;
-    if (!PyArg_ParseTuple(args, "UO", &path_obj, &root))
+    PyObject* ecrits = nullptr;
+    PyObject* decoder = nullptr;
+    if (!PyArg_ParseTuple(args, "UO|OO", &path_obj, &root, &ecrits, &decoder))
         return nullptr;
     Py_ssize_t path_length;
     const char* path = PyUnicode_AsUTF8AndSize(path_obj, &path_length);
     if (path == nullptr)
         return nullptr;
     PyObject* resolved = sj_resolve_ref_path(path, path_length, root,
-                                             nullptr);
+                                             nullptr, ecrits, decoder);
     if (resolved == nullptr)
         Py_RETURN_NONE;
     return resolved;
@@ -2206,6 +2288,13 @@ struct PyHandler {
     // itération : place « root[N] » du maillon décodé seul (vide sinon). Ses
     // $ref partent de la racine du FICHIER, rootObject n'est que le maillon
     std::string refPrefixe;
+    // arguments écrits des objets construits, gardés le temps du décodage si
+    // le document peut porter un renvoi vers eux [DAT-30]
+    bool gardeArgs = false;
+    PyObject* argsEcrits = nullptr;        // réf forte, dict partagé
+    PyObject* argsEnCours = nullptr;       // réf forte, enveloppe qui se ferme
+    PyObject* decodeur = nullptr;          // empruntée : l'appelant la tient
+    bool miseAJour = false;                // obj=, rehydrate=False
     bool rootAttrSet;
     std::unordered_map<std::string, PyObject*> decodePlans;  // réfs possédées
     // classes dont la charge __init__/__new__[0] est du base64 à décoder
@@ -2438,6 +2527,8 @@ struct PyHandler {
             Py_DECREF(entry.second);
         Py_XDECREF(typeValuesCache);
         Py_XDECREF(rootObject);
+        Py_XDECREF(argsEcrits);
+        Py_XDECREF(argsEnCours);
         while (nDictsLibres > 0)
             Py_DECREF(dictsLibres[--nDictsLibres]);
         ReleasePendingB64();
@@ -2998,15 +3089,17 @@ struct PyHandler {
     PyObject* SuitChemin(const char* str, Py_ssize_t length) {
         const size_t lg = refPrefixe.size();
         if (lg == 0 || length < 4 || (length > 4 && str[4] != '['))
-            return sj_resolve_ref_path(str, length, rootObject, &stack);
+            return sj_resolve_ref_path(str, length, rootObject, &stack,
+                                       argsEcrits, decodeur, miseAJour);
         if (length > 5 && str[5] == '\'')
-            return sj_resolve_ref_path(str, length, rootObject, &stack);
+            return sj_resolve_ref_path(str, length, rootObject, &stack,
+                                       argsEcrits, decodeur, miseAJour);
         if ((size_t) length < lg || memcmp(str, refPrefixe.data(), lg) != 0)
             return nullptr;
         std::string relatif("root");
         relatif.append(str + lg, (size_t) length - lg);
         return sj_resolve_ref_path(relatif.data(), (Py_ssize_t) relatif.size(),
-                                   rootObject, &stack);
+                                   rootObject, &stack, argsEcrits, decodeur, miseAJour);
     }
 
     // résolution directe d'un chemin $ref depuis le tampon de parse, sans
@@ -3043,6 +3136,19 @@ struct PyHandler {
         return resolu;
     }
 
+    // mise à jour : start_object a empilé ce dict dans `ancestors`, et un
+    // $ref résolu ici ne passe pas par end_object, qui le dépile [DAT-30]
+    bool AncetreFerme() {
+        if (!miseAJour)
+            return true;
+        PyObject* ancetres = PyObject_GetAttrString(decodeur, "ancestors");
+        PyObject* depile = ancetres == nullptr ? nullptr
+            : PyObject_CallMethod(ancetres, "pop", nullptr);
+        Py_XDECREF(ancetres);
+        Py_XDECREF(depile);
+        return depile != nullptr;
+    }
+
     // cible d'un $ref résolu (réf possédée par l'appelant) : faux si elle est
     // encore à l'état d'enveloppe — sauf, en réhydratation, quand son objet
     // est déjà construit et rangé dans "__class__" : il prend sa place
@@ -3051,6 +3157,8 @@ struct PyHandler {
             return true;
         PyObject* classe = PyDict_GetItem(*cible, class_key_name);
         if (classe == nullptr)
+            return true;
+        if (!sj_enveloppe_ouverte(*cible, stack, miseAJour))
             return true;
         if (!rehydrateOn || PyUnicode_CheckExact(classe))
             return false;
@@ -3372,6 +3480,30 @@ struct PyHandler {
         return inst;
     }
 
+    // dérivé de dict, de list ou de deque qui a des éléments : jamais adopté,
+    // il garderait les siens au lieu de ceux du json. Le vider ici perdrait
+    // son contenu si la lecture échoue plus loin. -1 = erreur posée [DAT-34]
+    static int SjConteneurPlein(PyObject* inst) {
+        if (PyDict_Check(inst))
+            return PyDict_GET_SIZE(inst) != 0;
+        if (PyList_Check(inst))
+            return PyList_GET_SIZE(inst) != 0;
+        static PyObject* deque = nullptr;
+        if (deque == nullptr) {
+            PyObject* module = PyImport_ImportModule("collections");
+            if (module == nullptr)
+                return -1;
+            deque = PyObject_GetAttrString(module, "deque");
+            Py_DECREF(module);
+            if (deque == nullptr)
+                return -1;
+        }
+        if (!PyObject_TypeCheck(inst, (PyTypeObject*) deque))
+            return 0;
+        Py_ssize_t n = PyObject_Size(inst);
+        return n < 0 ? -1 : n != 0;
+    }
+
     // l'objet de l'enveloppe au niveau `niveau` : son homologue vivant adopté
     // (même type exact, trouvé par la chaîne des clés depuis l'ancêtre
     // construit ou la racine vivante), sinon construit. NOUVELLE réf ;
@@ -3423,6 +3555,14 @@ struct PyHandler {
                 // la racine : l'objet obj= est adopté tel quel
                 inst = liveRoot;
                 Py_XINCREF(inst);
+                int plein = inst == nullptr || Py_TYPE(inst) != cls
+                    ? 0 : SjConteneurPlein(inst);
+                if (plein != 0)
+                    Py_CLEAR(inst);
+                if (plein < 0) {
+                    Py_DECREF(cles);
+                    return nullptr;
+                }
             } else {
                 PyObject* depart = ancetre != nullptr ? ancetre : liveRoot;
                 if (depart != nullptr) {
@@ -3431,7 +3571,14 @@ struct PyHandler {
                         Py_DECREF(cles);   // [CRA-10] interruption
                         return nullptr;
                     }
-                    if (inst != nullptr && Py_TYPE(inst) != cls)
+                    int plein = inst == nullptr || Py_TYPE(inst) != cls
+                        ? 0 : SjConteneurPlein(inst);
+                    if (plein < 0) {
+                        Py_DECREF(inst);
+                        Py_DECREF(cles);
+                        return nullptr;
+                    }
+                    if (inst != nullptr && (plein || Py_TYPE(inst) != cls))
                         Py_CLEAR(inst);
                     else if (inst != nullptr && !SjSansArgs(args)) {
                         if (decoderReconcile == nullptr) {
@@ -4457,6 +4604,78 @@ struct PyHandler {
     }
 
     bool EndObject(SizeType member_count) {
+        if (!gardeArgs)
+            return EndObjectCoeur(member_count);
+        HandlerContext& ctx = stack.back();
+        PyObject* args = ctx.envArgs;
+        PyObject* classe = ctx.envClass;
+        if (args == nullptr && ctx.object != nullptr
+            && PyDict_CheckExact(ctx.object)
+            && PyDict_GetItem(ctx.object, class_key_name) != nullptr) {
+            classe = PyDict_GetItem(ctx.object, class_key_name);
+            args = PyDict_GetItem(ctx.object, init_key_name);
+            if (args == nullptr)
+                args = PyDict_GetItem(ctx.object, new_key_name);
+        }
+        if (args != nullptr && !SjArgsSansCible(args)
+            && !SjClasseOctets(classe))
+            argsEnCours = Py_NewRef(args);
+        bool ok = EndObjectCoeur(member_count);
+        Py_CLEAR(argsEnCours);
+        return ok;
+    }
+
+    static bool SjSimple(PyObject* v) {
+        return PyUnicode_CheckExact(v) || PyLong_CheckExact(v)
+            || PyFloat_CheckExact(v) || PyBool_Check(v) || v == Py_None;
+    }
+
+    // arguments où aucun renvoi ne peut viser : liste de seuls str, nombres,
+    // booléens, None
+    static bool SjArgsSansCible(PyObject* args) {
+        if (SjSimple(args))
+            return true;
+        if (!PyList_CheckExact(args))
+            return false;
+        for (Py_ssize_t i = 0; i < PyList_GET_SIZE(args); i++)
+            if (!SjSimple(PyList_GET_ITEM(args, i)))
+                return false;
+        return true;
+    }
+
+    // leur charge est du texte (ou le tampon où il se décode), la forme d'un
+    // tableau une liste neuve : rien que l'encodeur désigne par un renvoi
+    static bool SjClasseOctets(PyObject* classe) {
+        return classe != nullptr && PyUnicode_CheckExact(classe)
+            && (PyUnicode_CompareWithASCIIString(classe, "numpyB64") == 0
+                || PyUnicode_CompareWithASCIIString(classe, "bytes") == 0
+                || PyUnicode_CompareWithASCIIString(classe, "bytearray") == 0);
+    }
+
+    // l'enveloppe qui se ferme a donné `inst` ; faux = erreur posée
+    bool GardeArgs(PyObject* inst) {
+        PyObject* args = argsEnCours;
+        if (args == nullptr || inst == args || PyDict_CheckExact(inst))
+            return true;
+        argsEnCours = nullptr;
+        if (argsEcrits == nullptr) {
+            argsEcrits = PyDict_New();
+            if (argsEcrits == nullptr) {
+                Py_DECREF(args);
+                return false;
+            }
+        }
+        PyObject* id = PyLong_FromVoidPtr(inst);
+        PyObject* paire = PyTuple_Pack(2, inst, args);
+        Py_DECREF(args);
+        int rc = id == nullptr || paire == nullptr
+            ? -1 : PyDict_SetItem(argsEcrits, id, paire);
+        Py_XDECREF(id);
+        Py_XDECREF(paire);
+        return rc == 0;
+    }
+
+    bool EndObjectCoeur(SizeType member_count) {
         HandlerContext& ctx_ref = stack.back();
 
         // ----- enveloppe capturée au parse : instanciation directe, sans
@@ -4482,6 +4701,10 @@ struct PyHandler {
                                      ctx_ref.envClass, ctx_ref.envArgs,
                                      ctx_ref.envSlot);
             if (direct != nullptr) {
+                if (argsEnCours != nullptr && !GardeArgs(direct)) {
+                    Py_DECREF(direct);
+                    return false;
+                }
                 if (ctx_ref.copiedKey)
                     PyMem_Free((void*) ctx_ref.key);
                 PyObject* vide = ctx_ref.object;
@@ -4525,6 +4748,8 @@ struct PyHandler {
         // ----- $ref résolu au vol (raccourci de String) : le dict est resté
         // vide, il est jeté et la cible prend sa place chez le parent
         if (refResolu != nullptr) {
+            if (!AncetreFerme())
+                return false;
             Py_DECREF(mapping);
             return ReplaceInParent(refResolu);
         }
@@ -4901,7 +5126,15 @@ struct PyHandler {
             if (replacement == nullptr)
                 return false;
         }
+        else if (!AncetreFerme()) {
+            Py_DECREF(replacement);
+            return false;
+        }
 
+        if (argsEnCours != nullptr && !GardeArgs(replacement)) {
+            Py_DECREF(replacement);
+            return false;
+        }
         return ReplaceInParent(replacement);
     }
 
@@ -6186,6 +6419,21 @@ PyTypeObject Decoder_Type = {
     } while(0)
 
 
+static bool
+sj_contient(const char* texte, size_t n, const char* motif, size_t lg)
+{
+    const char* fin = texte + n;
+    for (const char* p = texte; (size_t) (fin - p) >= lg; p++) {
+        p = (const char*) memchr(p, '.', (size_t) (fin - p) - lg + 1);
+        if (p == nullptr)
+            return false;
+        if (memcmp(p, motif, lg) == 0)
+            return true;
+    }
+    return false;
+}
+
+
 static PyObject*
 do_decode(PyObject* decoder, const char* jsonStr, Py_ssize_t jsonStrLen,
           PyObject* jsonStream, size_t chunkSize, PyObject* objectHook,
@@ -6195,6 +6443,20 @@ do_decode(PyObject* decoder, const char* jsonStr, Py_ssize_t jsonStrLen,
     PyHandler handler(decoder, objectHook, datetimeMode, uuidMode, numberMode);
     if (refRang >= 0)
         handler.refPrefixe = "root[" + std::to_string(refRang) + "]";
+    // renvoi possible vers un argument de constructeur : lu dans le texte ;
+    // un flux ne se relit pas, on garde toujours [DAT-30]
+    handler.decodeur = decoder;
+    if (decoder != nullptr) {
+        PyObject* drapeau = PyObject_GetAttr(decoder, updating_name);
+        handler.miseAJour = drapeau == Py_True;
+        if (drapeau == nullptr)
+            PyErr_Clear();
+        Py_XDECREF(drapeau);
+    }
+    handler.gardeArgs = decoder != nullptr
+        && (jsonStr == nullptr
+            || sj_contient(jsonStr, (size_t) jsonStrLen, ".__init__", 9)
+            || sj_contient(jsonStr, (size_t) jsonStrLen, ".__new__", 8));
     Reader reader;
 
     // pause du GC generationnel pendant le parse : tout ce qui est construit
@@ -6330,6 +6592,21 @@ do_decode(PyObject* decoder, const char* jsonStr, Py_ssize_t jsonStrLen,
         // Catch possible error raised in associated stream operations
         Py_XDECREF(handler.root);
         return nullptr;
+    }
+
+    // des renvois restent à résoudre : la post-passe python en a besoin
+    if (handler.argsEcrits != nullptr) {
+        PyObject* restants = PyObject_GetAttr(decoder, duplicates_name);
+        if (restants == nullptr)
+            PyErr_Clear();
+        else if (PyList_Check(restants) && PyList_GET_SIZE(restants) > 0
+                 && PyObject_SetAttrString(decoder, "_args_ecrits",
+                                           handler.argsEcrits) < 0) {
+            Py_DECREF(restants);
+            Py_XDECREF(handler.root);
+            return nullptr;
+        }
+        Py_XDECREF(restants);
     }
 
     return handler.root;
@@ -9471,7 +9748,8 @@ dumps_internal(
                         bool flat = PyDict_CheckExact(state_obj)
                             && !sj_state_key_reserved(state_obj);
                         if (flat
-                            && PyObject_HasAttrString(object, "__setstate__")) {
+                            && PyObject_HasAttrString(
+                                (PyObject*) Py_TYPE(object), "__setstate__")) {
                             Py_ssize_t key_pos = 0;
                             PyObject* key;
                             PyObject* val;

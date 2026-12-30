@@ -83,6 +83,17 @@ Unreleased
   when written (only its attributes were); they are now written under
   ``"__items__"``, as for ``OrderedDict`` and ``deque``. Documents written before
   do not contain the lost items
+* fix: a ``$ref`` to a constructor argument (same object given twice to
+  ``__reduce__`` arguments, nested ``defaultdict``) or into a dict with tuple
+  keys raised ``TypeError`` or silently gave a wrong object. The format is
+  unchanged, existing documents now load correctly
+* fix: a dict with its own ``"__class__"`` key, used twice, came back as two
+  different objects; an attribute of a dict subclass having the name of one of
+  its keys was confused with that key by ``$ref``
+* fix: ``loads(obj=...)`` silently kept the old items of a live instance of a
+  ``dict`` or ``list`` subclass when the document had none; a live
+  container that has items is now always replaced by a new one, and is left
+  untouched if the document cannot be read
 
 Version 0.4.0
 -------------
