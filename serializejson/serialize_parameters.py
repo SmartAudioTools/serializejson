@@ -43,3 +43,31 @@ forceAbsolutPath = False
 # tabulation         = '\t'       # tabulation utilisée, peut êter " ", "  ", "    ", "\t" . On utilisara de préférence "\t" pour economiser de la mémoire tout en restant lisible
 # round_float         = 0          # 0 si pas d'arrondi , entier correspondant au nombre de chiffres après la virgule sinon (permet de preserver mémoire et  eviter plantage de python)
 # numpy_types_to_python_types = True # ne sert que pour la serialisation en python !?
+
+# valeurs lues HORS d'un appel -------------------------------------
+# Pendant un dump ou un load, ce module rend d'abord les paramètres de l'appel
+# en cours dans le fil (FIL-4) ; ce qui suit ne sert qu'aux noms qu'il ne porte
+# pas (FIL-4c : tools.instance ou un greffon appelés directement, arguments
+# d'un objet vivant comparés pendant un load).
+
+# défauts du Decoder
+setters = True
+properties = True
+
+_defauts_encodeur = None
+
+
+def __getattr__(nom):
+    # défauts de l'Encoder, valeurs résolues : pris sur un encodeur sans
+    # argument plutôt que recopiés ici, où ils se périmeraient
+    global _defauts_encodeur
+    if not nom.startswith("__"):
+        if _defauts_encodeur is None:
+            from . import Encoder
+
+            encodeur = Encoder()
+            encodeur._update_serialize_parameters()
+            _defauts_encodeur = encodeur._params_pousses
+        if nom in _defauts_encodeur:
+            return _defauts_encodeur[nom]
+    raise AttributeError("module %r has no attribute %r" % (__name__, nom))

@@ -79,8 +79,11 @@ def test_parametres_hors_appel_et_nthreads_restaures():
     finally:
         rapidjson._params_pose(precedents)
     assert serialize_parameters.strict_pickle is False
-    _a().dumps([1])
-    assert not hasattr(serialize_parameters, "numpy_array_readable_max_size")
+    e = _a()
+    e.dumps([1])
+    # le réglage de l'encodeur ne reste pas : le défaut revient (FIL-4c)
+    assert e.numpy_array_readable_max_size != 0
+    assert serialize_parameters.numpy_array_readable_max_size == 0
 
 
 def test_ecriture_tierce_dans_le_module():
