@@ -18,7 +18,8 @@ urgence avec les items par ordre décroissant d'urgence ».
     repassent par agrandit. Correctif défensif : agrandit lève bad_alloc au lieu de rendre un tampon
     trop petit, converti en MemoryError par la garde de FIL-2.
 
-[A FAIRE - 27/12/2026] serialize_parameters et blosc_set_nthreads globaux, partagés entre fils [FIL-4]
+[FAIT W12 - 30/12/2026] serialize_parameters et blosc_set_nthreads globaux, partagés entre fils [FIL-4]
+    rang 11, DONE 2026-12-30 - Parametres d'encodeur par fil (rang 11).md (voie A : dict de paramètres posé par fil, lu par le getattro C du module ; nthreads thread_local).
     Les instances par fil de dumps/dumpb/loads ne protègent pas des paramètres globaux.
     W7 29/12 : non fait (rang 7) — refonte : serialize_parameters est lu par le C comme objet
     inscrit ; le rendre propre au fil (contextvars ou threading.local relu par le C) change
@@ -29,6 +30,11 @@ urgence avec les items par ordre décroissant d'urgence ».
     Python) ou lecteurs réécrits vers l'encodeur courant ; coût à mesurer sur le pire cas avant de choisir.
     tests/test_fils_parametres.py : deux fils ROUGE 3/3 sur HEAD (xfail strict) ; imbriqué VERT sur HEAD, cause non
     creusée (le greffon ne relit pas le module après retour : poussée mise en cache quelque part ?) — à creuser d'abord.
+
+[A FAIRE - 30/12/2026] L'encodeur garde son dernier objet écrit dans `_root` après l'appel [FIL-4b]
+    Relevé par W12 (FIL-4) : Encoder().dumps([gros]) puis del gros → le tableau reste vivant (référence dans
+    e.__dict__['_root'], attribut volatil) jusqu'au dump suivant ou la mort de l'encodeur. Préexistant (904de4c).
+    Vider `_root` à la sortie de l'appel si rien ne le relit ensuite (append ? $ref ?), à vérifier avant.
 
 [FAIT W7 - 29/12/2026] mtScratch partagé par l'Encoder alors que le GIL est rendu [FIL-5]
     rapidjson.cpp:6928, 7008 ; deux fils sur un même Encoder (listes >= 32 768 nombres). À vérifier.

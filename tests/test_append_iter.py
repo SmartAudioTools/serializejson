@@ -115,10 +115,11 @@ def test_append_compact_inchange(chemin):
 def test_poussee_amortie_pas_rejouee_a_chaque_maillon(chemin):
     """La comptabilité d'append ne doit pas invalider la poussée amortie.
 
-    `_update_serialize_parameters` pousse les paramètres globaux et résout
-    le nombre de threads blosc — un `os.cpu_count()`, appel système à ~2 µs.
-    Elle est gardée par un témoin `_owner` que le `__setattr__` de la classe
-    remet à zéro dès qu'un attribut change. Or `append` tient un rang, un
+    `_update_serialize_parameters` bâtit le dict de paramètres de
+    l'encodeur et résout le nombre de threads blosc — un `os.cpu_count()`,
+    appel système à ~2 µs. Elle est gardée par ce dict, `_params_pousses`,
+    que le `__setattr__` de la classe retire dès qu'un attribut change
+    (FIL-4). Or `append` tient un rang, un
     descripteur et deux témoins : écrits par `self.x = ...`, ils
     invalidaient la garde à CHAQUE maillon, et la poussée se rejouait en
     entier. Mesuré le 08/08/2026 : 7,6 µs par append au lieu de 2,9 sur

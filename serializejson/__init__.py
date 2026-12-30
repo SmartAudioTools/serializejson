@@ -61,6 +61,7 @@ import threading
 import time
 import types
 import inspect
+import numbers
 import warnings
 import weakref
 import io
@@ -573,23 +574,6 @@ def _ferme_appends_ouverts():
 
 
 atexit.register(_ferme_appends_ouverts)
-
-
-# serialize_parameters._owner / _decoder_owner : référence FAIBLE vers le
-# dernier encodeur/décodeur qui a poussé les paramètres globaux, sans quoi il
-# ne mourrait jamais (DAT-15). Une weakref par instance, gardée sur elle ; le
-# C compare de même (sj_params_owner_is). Jamais id() : adresse réutilisable.
-def _ref_de(obj):
-    d = obj.__dict__
-    r = d.get("_ref_soi")
-    if r is None:
-        r = d["_ref_soi"] = weakref.ref(obj)
-    return r
-
-
-def _proprietaire(nom):
-    r = getattr(serialize_parameters, nom, None)
-    return r() if type(r) is weakref.ref else None
 
 
 def _descripteur(fp):
@@ -2207,20 +2191,27 @@ class Encoder(rapidjson.Encoder):
                                  "_already_serialized_keep_alive", "_root"))
 
     def __setattr__(self, name, value):
-        # invalide la poussée amortie des paramètres globaux : le prochain
-        # appel repoussera (voir _update_serialize_parameters)
+        # invalide la poussée amortie des paramètres : le prochain appel les
+        # rebâtira (voir _update_serialize_parameters)
         super().__setattr__(name, value)
-        if name not in Encoder._volatile_attrs and \
-                _proprietaire("_owner") is self:
-            serialize_parameters._owner = None
+        if name not in Encoder._volatile_attrs:
+            self.__dict__.pop("_params_pousses", None)
+
+    # ni paramètres ni état à publier aux greffons
+    _non_pousses = _volatile_attrs | frozenset(("_cle_json",
+                                                "_params_pousses"))
 
     def _update_serialize_parameters(self):
-        # amorti : ne repousse les paramètres globaux (et les threads blosc)
-        # que si un autre Encoder/Decoder a poussé entre-temps ou si un
-        # attribut de celui-ci a changé (invalidation par __setattr__).
-        # Mesuré : cette poussée valait 2,2 µs sur les 3,3 µs d'un dump
-        # minuscule — le coût fixe par appel dominait les micro-benchmarks
-        if _proprietaire("_owner") is self:
+        # FIL-4 : bâtit `_params_pousses`, le dict des paramètres que lisent
+        # les greffons et tools.py par serialize_parameters. Le C le pose
+        # pour le fil appelant le temps de l'appel (et le nombre de threads
+        # blosc qu'il porte), puis restaure ceux de l'appel englobant : deux
+        # fils, ou un dump imbriqué dans un __reduce__, ne lisent plus les
+        # paramètres l'un de l'autre. Bâti une fois par instance, effacé par
+        # __setattr__ : passer d'un encodeur à l'autre ne coûte plus rien
+        # (mesuré, avant : 2,2 µs sur les 3,3 µs d'un dump minuscule, à
+        # chaque changement d'encodeur)
+        if "_params_pousses" in self.__dict__:
             return
         # résolution des valeurs symboliques :
         #   "cpus"       -> autant de threads que de coeurs, sans garantie
@@ -2270,20 +2261,29 @@ class Encoder(rapidjson.Encoder):
             self.__dict__["_cle_json"] = self._cle_json
         else:
             self.__dict__["_cle_json"] = None
-        serialize_parameters.__dict__.update(self.__dict__)
-        # la méthode liée _cle_json tiendrait l'encodeur vivant depuis le
-        # module (DAT-15) ; seul le C la lit, sur l'encodeur lui-même
-        serialize_parameters.__dict__.pop("_cle_json", None)
-        serialize_parameters.__dict__.update(self.plugins_parameters)
+        # la méthode liée _cle_json ferait un cycle (seul le C la lit, sur
+        # l'encodeur lui-même) ; les attributs volatils (dont l'objet en
+        # cours, _root) ne sont pas des paramètres
+        non_pousses = Encoder._non_pousses
+        # copie en UNE opération C : itérer self.__dict__ en Python pendant
+        # qu'un autre fil partageant l'encodeur y ajoute une clé lèverait
+        # « dictionary changed size during iteration »
+        params = self.__dict__.copy()
+        for nom in non_pousses:
+            params.pop(nom, None)
+        params.update(self.plugins_parameters)
         # les plugins lisent les valeurs RÉSOLUES (ni le "determinist"
-        # symbolique, ni le seuil par espèce, ne doivent leur parvenir)
-        serialize_parameters.bytes_compression_threads = resolved
-        serialize_parameters.bytes_size_compression_threshold = \
-            self._seuil_bytes
-        serialize_parameters.numpy_size_compression_threshold = \
-            self._seuil_numpy
-        serialize_parameters._owner = _ref_de(self)
-        serialize_parameters._decoder_owner = None
+        # symbolique, ni le seuil par espèce, ne doivent leur parvenir) ; le
+        # C relit bytes_compression_threads pour le fil à chaque appel
+        # int EXACT : le C ne relit qu'un int (numpy.int64, IntEnum, True
+        # n'étaient honorés qu'au premier appel) ; toute autre valeur (None,
+        # chaîne inconnue sans libblosc2) reste tolérée, ignorée par le C
+        params["bytes_compression_threads"] = (
+            int(resolved) if isinstance(resolved, numbers.Integral)
+            else resolved)
+        params["bytes_size_compression_threshold"] = self._seuil_bytes
+        params["numpy_size_compression_threshold"] = self._seuil_numpy
+        self.__dict__["_params_pousses"] = params
 
     def _cle_json(self, key):
         # encodage d'une clé de dict non portée par le C (tuple, frozenset,
@@ -3186,14 +3186,18 @@ class Decoder(rapidjson.Decoder):
     # drapeaux du chemin rapide, queue des doublons. Il ne rappelle le Python
     # que sur les trois chemins rares ci-dessous.)
 
+    def _params_decodage(self):
+        # les seuls paramètres que la lecture publie aux greffons et à
+        # tools.py (les autres noms retombent sur le module)
+        return {"strict_pickle": self.strict_pickle,
+                "setters": self.setters,
+                "properties": self.properties}
+
     def _push_decode_parameters(self):
-        # poussée des paramètres globaux, sur défaut de la garde amortie
-        # (voir Encoder._update_serialize_parameters) — appelée par le C
-        serialize_parameters.strict_pickle = self.strict_pickle
-        serialize_parameters.setters = self.setters
-        serialize_parameters.properties = self.properties
-        serialize_parameters._decoder_owner = _ref_de(self)
-        serialize_parameters._owner = None
+        # sur défaut de la garde amortie — appelée par le C, qui pose ce dict
+        # pour le fil le temps de l'appel (voir
+        # Encoder._update_serialize_parameters)
+        self.__dict__["_params_pousses"] = self._params_decodage()
 
     def _call_update(self, json, obj):
         # mise à jour d'un objet existant — appelée par le C, qui a déjà posé
@@ -3581,7 +3585,7 @@ class Decoder(rapidjson.Decoder):
 
     def _decode_maillon(self):
         # décode UN maillon depuis file_iter — appelé par le fil de lecture
-        # d'avance (_LectureAvance), jamais par l'appelant directement.
+        # d'avance (_LectureAvance) ou par __next__ (voie directe).
         # état volatil par décodage : ce chemin appelle _decode BRUT, sans le
         # tp_call C qui pose ces attributs — l'itération n'avait aucun test,
         # elle a cassé silencieusement pendant la migration ($ref/root), et
@@ -3596,6 +3600,12 @@ class Decoder(rapidjson.Decoder):
         # chemin général, correct que l'objet appendé soit dict, liste ou
         # scalaire)
         self.json_startswith_curly = False
+        # FIL-4 : la voie brute ne traverse pas le tp_call C, qui pose les
+        # paramètres de lecture pour le fil : les poser ici, le temps du
+        # maillon (fil de lecture d'avance ou appelant), puis rendre ceux de
+        # l'appel englobant. Avant : l'itération lisait ceux du DERNIER
+        # encodeur/décodeur appelé, dans n'importe quel fil
+        precedents = rapidjson._params_pose(self._params_decodage())
         try:
             loaded = rapidjson.Decoder._decode(
                 self, self.file_iter, chunk_size=self.chunk_size
@@ -3606,6 +3616,8 @@ class Decoder(rapidjson.Decoder):
                 raise StopIteration
             else:
                 raise
+        finally:
+            rapidjson._params_pose(precedents)
         if self.duplicates_to_replace:
             # le maillon a été écrit à sa PLACE dans le document : ses chemins
             # « $ref » partent de la racine du fichier (« root[3]['x'] »), et
@@ -3679,28 +3691,7 @@ class _LectureAvance:
             if decodeur is None:
                 break
             try:
-                # la voie brute ne pousse pas les paramètres globaux (le
-                # tp_call C n'est pas traversé) : les poser ici — sans quoi
-                # l'itération lisait ceux du DERNIER encodeur/décodeur
-                # appelé (défaut préexistant). Poussée par VALEURS, sans
-                # s'inscrire comme propriétaire : les propriétaires sont
-                # EFFACÉS à chaque écriture, pour forcer la repoussée du
-                # prochain appelant ; valeurs déjà en place = aucune
-                # écriture, les amortissements des autres tiennent
-                if (
-                    serialize_parameters.strict_pickle
-                    is not decodeur.strict_pickle
-                    or getattr(serialize_parameters, "setters", None)
-                    is not decodeur.setters
-                    or getattr(serialize_parameters, "properties", None)
-                    is not decodeur.properties
-                ):
-                    serialize_parameters.strict_pickle = \
-                        decodeur.strict_pickle
-                    serialize_parameters.setters = decodeur.setters
-                    serialize_parameters.properties = decodeur.properties
-                    serialize_parameters._decoder_owner = None
-                    serialize_parameters._owner = None
+                # paramètres posés pour ce fil par _decode_maillon (FIL-4)
                 maillon = decodeur._decode_maillon()
             except StopIteration as fin:
                 self.resultats.put(("fin", fin))

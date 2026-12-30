@@ -310,41 +310,119 @@ static PyObject* write_name = nullptr;
 static PyObject* encoding_name = nullptr;
 
 // protocole serializejson : types enregistrés par register_serializejson()
-// et module serialize_parameters (paramètres globaux, poussée amortie)
 static PyObject* sj_encoder_type = nullptr;
 static PyObject* sj_decoder_type = nullptr;
-static PyObject* sj_params_module = nullptr;
 
-// `_owner` / `_decoder_owner` : weakref vers le dernier encodeur/décodeur qui
-// a poussé les paramètres globaux — FAIBLE, pour que ce dernier puisse mourir
-// (et un append resté ouvert se terminer, DAT-15). Toute autre valeur (None,
-// ancien greffon) vaut « pas poussé » : un défaut à tort ne coûte qu'une
-// repoussée. Jamais d'id() : une adresse réutilisée serait un succès à tort.
-static bool
-sj_params_owner_is(PyObject* nom, PyObject* self)
+// FIL-4 : paramètres de l'appel serializejson EN COURS DANS CE FIL — le dict
+// `_params_pousses` de l'encodeur (ou du décodeur), bâti une fois par
+// instance et invalidé par son __setattr__. Le module serialize_parameters
+// les lit d'abord ici (sj_params_getattro), puis dans son propre __dict__
+// (valeurs par défaut, réglages de l'utilisateur). Référence FORTE.
+// Avant : un seul module global, réécrit à chaque changement d'encodeur —
+// deux fils, ou un dump imbriqué dans un __reduce__, lisaient les paramètres
+// de l'autre.
+static thread_local PyObject* sj_params_courants = nullptr;
+
+static void
+sj_params_pose(PyObject* d)
 {
-    PyObject* o = PyObject_GetAttr(sj_params_module, nom);
-    if (o == nullptr) {
-        PyErr_Clear();
-        return false;
-    }
-    bool r = false;
-    if (PyWeakref_CheckRefExact(o)) {
-#if PY_VERSION_HEX >= 0x030D0000
-        PyObject* cible = nullptr;
-        if (PyWeakref_GetRef(o, &cible) < 0)
-            PyErr_Clear();
-        r = cible == self;
-        Py_XDECREF(cible);
-#else
-        r = PyWeakref_GetObject(o) == self;
-#endif
-    }
-    Py_DECREF(o);
-    return r;
+    Py_XINCREF(d);
+    PyObject* ancien = sj_params_courants;
+    sj_params_courants = d;
+    Py_XDECREF(ancien);
 }
-static PyObject* owner_name = nullptr;
-static PyObject* decoder_owner_name = nullptr;
+
+// posée dans encoder_call / decoder_call AVANT le try : à leur sortie (même
+// par exception C++, déjà convertie, le GIL tenu), le fil retrouve les
+// paramètres et le nombre de threads blosc de l'appel englobant
+struct SjParamsFil {
+    PyObject* params;
+    int nthreads;
+    SjParamsFil()
+        : params(sj_params_courants),
+          nthreads(serializejson_blosc2_nthreads_global) {
+        Py_XINCREF(params);
+    }
+    ~SjParamsFil() {
+        PyObject* courant = sj_params_courants;
+        sj_params_courants = params;   // la référence passe au fil
+        serializejson_blosc2_nthreads_global = nthreads;
+        Py_XDECREF(courant);
+    }
+};
+
+static PyObject*
+sj_params_getattro(PyObject* module, PyObject* nom)
+{
+    PyObject* d = sj_params_courants;
+    if (d != nullptr) {
+        PyObject* v = PyDict_GetItemWithError(d, nom);
+        if (v != nullptr)
+            return Py_NewRef(v);
+        if (PyErr_Occurred())
+            return nullptr;
+    }
+    return PyModule_Type.tp_getattro(module, nom);
+}
+
+// écriture : pendant un appel (dict posé pour ce fil), dans CE dict — le
+// fil relit ce qu'il vient d'écrire, sans toucher les autres fils ; elle
+// vaut pour l'encodeur (ou le décodeur) en cours jusqu'à son prochain
+// __setattr__, qui rebâtit le dict. Hors appel, dans le module (défauts
+// communs à tous les fils). Les noms « __x » vont toujours au module.
+static int
+sj_params_setattro(PyObject* module, PyObject* nom, PyObject* v)
+{
+    PyObject* d = sj_params_courants;
+    if (d != nullptr && PyUnicode_Check(nom)
+            && PyUnicode_GetLength(nom) >= 2
+            && PyUnicode_READ_CHAR(nom, 0) == '_'
+            && PyUnicode_READ_CHAR(nom, 1) == '_')
+        d = nullptr;
+    if (d == nullptr)
+        return PyModule_Type.tp_setattro(module, nom, v);
+    if (v != nullptr)
+        return PyDict_SetItem(d, nom, v);
+    // del : retire du dict du fil ; absent du dict, le module décide
+    int r = PyDict_Contains(d, nom);
+    if (r < 0)
+        return -1;
+    if (r == 1)
+        return PyDict_DelItem(d, nom);
+    return PyModule_Type.tp_setattro(module, nom, v);
+}
+
+static PyType_Slot sj_params_slots[] = {
+    {Py_tp_getattro, (void*) sj_params_getattro},
+    {Py_tp_setattro, (void*) sj_params_setattro},
+    {0, nullptr}
+};
+
+static PyType_Spec sj_params_spec = {
+    "serializejson.ParametresParFil", 0, 0, Py_TPFLAGS_DEFAULT,
+    sj_params_slots
+};
+
+static PyObject* params_pousses_name = nullptr;      // "_params_pousses"
+static PyObject* bytes_compression_threads_name = nullptr;
+
+// `_params_pousses` de l'instance s'il est là et est un dict (référence
+// forte), sinon nullptr sans erreur
+static PyObject*
+sj_params_de(PyObject* self)
+{
+    PyObject* d = PyObject_GetAttr(self, params_pousses_name);
+    if (d == nullptr) {
+        PyErr_Clear();
+        return nullptr;
+    }
+    if (!PyDict_CheckExact(d)) {
+        Py_DECREF(d);
+        return nullptr;
+    }
+    return d;
+}
+
 static PyObject* update_parameters_name = nullptr;
 static PyObject* push_decode_parameters_name = nullptr;
 static PyObject* call_update_name = nullptr;
@@ -6304,6 +6382,7 @@ decoder_call_corps(PyObject* self, PyObject* args, PyObject* kwargs);
 static PyObject*
 decoder_call(PyObject* self, PyObject* args, PyObject* kwargs)
 {
+    SjParamsFil restaure;   // FIL-4 : détruite après les catch, GIL tenu
     try {
         return decoder_call_corps(self, args, kwargs);
     } catch (const std::bad_alloc&) {
@@ -6342,32 +6421,42 @@ decoder_call_corps(PyObject* self, PyObject* args, PyObject* kwargs)
         return decoder_raw_decode(self, jsonObject, chunkSizeObj);
     }
 
-    // garde amortie des paramètres globaux : mêmes comparaisons que
-    // l'ancienne voie Python (identité, jamais d'égalité par valeur : un
-    // défaut à tort ne coûte qu'une repoussée, un succès à tort serait faux)
-    bool pushed = sj_params_owner_is(decoder_owner_name, self);
+    // garde amortie des paramètres (FIL-4 : propres à l'instance, posés pour
+    // ce fil) : mêmes comparaisons que l'ancienne voie Python (identité,
+    // jamais d'égalité par valeur : un défaut à tort ne coûte qu'une
+    // repoussée, un succès à tort serait faux)
+    PyObject* params = sj_params_de(self);
+    bool pushed = params != nullptr;
     if (pushed) {
         PyObject* guardNames[3] =
             {strict_pickle_name, setters_name, properties_name};
         for (int gi = 0; gi < 3 && pushed; gi++) {
-            PyObject* a = PyObject_GetAttr(sj_params_module, guardNames[gi]);
+            PyObject* a = PyDict_GetItemWithError(params, guardNames[gi]);
             if (a == nullptr)
                 PyErr_Clear();
             PyObject* b = PyObject_GetAttr(self, guardNames[gi]);
             if (b == nullptr)
                 PyErr_Clear();
             pushed = (a != nullptr && a == b);
-            Py_XDECREF(a);
             Py_XDECREF(b);
         }
     }
     if (!pushed) {
+        Py_XDECREF(params);
         PyObject* r =
             PyObject_CallMethodNoArgs(self, push_decode_parameters_name);
         if (r == nullptr)
             return nullptr;
         Py_DECREF(r);
+        params = sj_params_de(self);
+        if (params == nullptr) {
+            PyErr_SetString(PyExc_RuntimeError,
+                            "_push_decode_parameters must set _params_pousses");
+            return nullptr;
+        }
     }
+    sj_params_pose(params);
+    Py_DECREF(params);
 
     // attributs volatils du chargement
     if (sj_set_new_volatile(self, converted_numpy_name, PySet_New(nullptr)) < 0
@@ -11282,6 +11371,7 @@ encoder_call_corps(PyObject* self, PyObject* args, PyObject* kwargs);
 static PyObject*
 encoder_call(PyObject* self, PyObject* args, PyObject* kwargs)
 {
+    SjParamsFil restaure;   // FIL-4 : détruite après les catch, GIL tenu
     try {
         return encoder_call_corps(self, args, kwargs);
     } catch (const std::bad_alloc&) {
@@ -11398,21 +11488,46 @@ encoder_call_corps(PyObject* self, PyObject* args, PyObject* kwargs)
 
     EncoderObject* e = (EncoderObject*) self;
     // protocole serializejson (l'ancien Encoder.__call__ Python) : poussée
-    // amortie des paramètres globaux, remise à zéro des attributs volatils
+    // amortie des paramètres, remise à zéro des attributs volatils
     bool sjProtocol = sj_is_registered(self, sj_encoder_type);
     // la poussée tenait-elle en entrant ? Rien n'a alors changé sur
-    // l'instance depuis le dernier appel — ce qui valide aussi le cache des
-    // rappels, plus bas
+    // l'instance depuis le dernier appel (son __setattr__ efface
+    // `_params_pousses`) — ce qui valide aussi le cache des rappels, plus bas
     bool pushed = false;
     if (sjProtocol) {
-        pushed = sj_params_owner_is(owner_name, self);
+        PyObject* params = sj_params_de(self);
+        pushed = params != nullptr;
         if (!pushed) {
             PyObject* r =
                 PyObject_CallMethodNoArgs(self, update_parameters_name);
             if (r == nullptr)
                 return nullptr;
             Py_DECREF(r);
+            params = sj_params_de(self);
+            if (params == nullptr) {
+                PyErr_SetString(
+                    PyExc_RuntimeError,
+                    "_update_serialize_parameters must set _params_pousses");
+                return nullptr;
+            }
         }
+        // FIL-4 : paramètres et threads blosc de CET encodeur, pour ce fil
+        // et la durée de l'appel (SjParamsFil restaure à la sortie)
+        sj_params_pose(params);
+        PyObject* nt = PyDict_GetItemWithError(params,
+                                               bytes_compression_threads_name);
+        if (nt != nullptr && PyLong_CheckExact(nt)) {
+            long n = PyLong_AsLong(nt);
+            if (n == -1 && PyErr_Occurred())
+                PyErr_Clear();
+            else
+                serializejson_blosc2_nthreads_global =
+                    (int) (n < 1 ? 1 : (n > INT16_MAX ? INT16_MAX : n));
+        } else if (nt == nullptr && PyErr_Occurred()) {
+            Py_DECREF(params);
+            return nullptr;
+        }
+        Py_DECREF(params);
         // l'équivalent C de _reset : mémo des doublons et classes rencontrées
         if (sj_set_new_volatile(self, dumped_classes_name,
                                 PySet_New(nullptr)) < 0
@@ -12271,9 +12386,37 @@ register_serializejson_fn(PyObject* Py_UNUSED(module), PyObject* args)
     Py_XSETREF(sj_encoder_type, encoderType);
     Py_INCREF(decoderType);
     Py_XSETREF(sj_decoder_type, decoderType);
-    Py_INCREF(params);
-    Py_XSETREF(sj_params_module, params);
+    // FIL-4 : le module serialize_parameters lit d'abord les paramètres de
+    // l'appel en cours dans le fil (sj_params_getattro) ; son __dict__ reste
+    // le repli (défauts, réglages de l'utilisateur, hors appel)
+    if (PyModule_CheckExact(params)) {
+        static PyObject* typeParFil = nullptr;
+        if (typeParFil == nullptr) {
+            typeParFil = PyType_FromSpecWithBases(
+                &sj_params_spec, (PyObject*) &PyModule_Type);
+            if (typeParFil == nullptr)
+                return nullptr;
+        }
+        if (PyObject_SetAttrString(params, "__class__", typeParFil) < 0)
+            return nullptr;
+    }
     Py_RETURN_NONE;
+}
+
+// FIL-4 : pose les paramètres lus par serialize_parameters pour CE fil (un
+// dict, ou None) et rend les précédents — pour les voies Python qui décodent
+// sans traverser le tp_call (itération maillon par maillon)
+static PyObject*
+params_pose_fn(PyObject* Py_UNUSED(module), PyObject* d)
+{
+    if (d != Py_None && !PyDict_CheckExact(d)) {
+        PyErr_SetString(PyExc_TypeError, "expected a dict or None");
+        return nullptr;
+    }
+    PyObject* ancien = sj_params_courants;
+    sj_params_courants = d == Py_None ? nullptr : Py_NewRef(d);
+    // la référence de l'ancien passe à l'appelant
+    return ancien != nullptr ? ancien : Py_NewRef(Py_None);
 }
 
 
@@ -12995,6 +13138,9 @@ static PyMethodDef functions[] = {
     {"_chacha20poly1305", (PyCFunction) sj_garde<sj_chacha20poly1305>, METH_VARARGS,
      "ChaCha20-Poly1305 IETF (clé, nonce, données, chiffre) par libsodium :"
      " bytes, ou None si l'étiquette ne s'authentifie pas."},
+    {"_params_pose", (PyCFunction) params_pose_fn, METH_O,
+     "FIL-4: set this thread's serialize_parameters (dict or None),"
+     " return the previous ones"},
     {"blosc_set_nthreads", (PyCFunction) sj_garde<blosc_set_nthreads_fn>, METH_O,
      "Nombre de threads de la libblosc2 chargée (None si non chargée)."},
     {"blosc_decompress_chunks", (PyCFunction) sj_garde<blosc_decompress_chunks_fn>,
@@ -13208,8 +13354,9 @@ module_exec(PyObject* m)
     if (root_attr_name == nullptr)
         return -1;
 
-    owner_name = PyUnicode_InternFromString("_owner");
-    decoder_owner_name = PyUnicode_InternFromString("_decoder_owner");
+    params_pousses_name = PyUnicode_InternFromString("_params_pousses");
+    bytes_compression_threads_name =
+        PyUnicode_InternFromString("bytes_compression_threads");
     update_parameters_name =
         PyUnicode_InternFromString("_update_serialize_parameters");
     push_decode_parameters_name =
@@ -13250,8 +13397,8 @@ module_exec(PyObject* m)
 
     // [CRA-10] noms internés non testés un à un
     if (fast_plain_end_object_name == nullptr
-        || owner_name == nullptr
-        || decoder_owner_name == nullptr
+        || params_pousses_name == nullptr
+        || bytes_compression_threads_name == nullptr
         || update_parameters_name == nullptr
         || push_decode_parameters_name == nullptr
         || call_update_name == nullptr

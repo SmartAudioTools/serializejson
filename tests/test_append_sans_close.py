@@ -51,8 +51,8 @@ def test_sortie_sans_close(tmp_path):
 
 
 def test_garde_amortie_des_parametres(monkeypatch):
-    # _owner est faible, mais la poussée amortie tient toujours : deux appels
-    # de suite sur la même instance ne repoussent pas, une autre instance si
+    # FIL-4 : paramètres bâtis une fois PAR INSTANCE ; passer de l'une à
+    # l'autre ne rebâtit rien, changer un attribut si
     vrai = serializejson.Encoder._update_serialize_parameters
     pousses = []
 
@@ -69,6 +69,9 @@ def test_garde_amortie_des_parametres(monkeypatch):
     b.dumps([3])
     assert pousses == [a, b]
     a.dumps([4])
+    assert pousses == [a, b]
+    a.indent = None
+    a.dumps([5])
     assert pousses == [a, b, a]
 
 

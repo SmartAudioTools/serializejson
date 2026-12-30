@@ -1443,7 +1443,10 @@ sj_zigzag_filter_backward(const uint8_t* src, uint8_t* dest, int32_t size,
 typedef int (*sj_blosc2_register_filter_t)(blosc2_filter*);
 static bool serializejson_blosc2_delta_ok = false;
 static bool serializejson_blosc2_zigzag_ok = false;
-static int serializejson_blosc2_nthreads_global = 1;
+// FIL-4 : PROPRE AU FIL — posé par l'appel serializejson en cours (encodeur
+// du fil), restauré à sa sortie ; lu seulement dans le fil appelant (les
+// blocs différés emportent leur valeur, Bloc::nthreads). Le nom est resté.
+static thread_local int serializejson_blosc2_nthreads_global = 1;
 
 
 struct SjDecompressJob {
