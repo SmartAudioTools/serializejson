@@ -94,6 +94,23 @@ Unreleased
   ``dict`` or ``list`` subclass when the document had none; a live
   container that has items is now always replaced by a new one, and is left
   untouched if the document cannot be read
+* change: ``Encoder.append`` writes the closing bracket with every element,
+  over the previous one, where it used to be written by ``close()`` only: the
+  file is a complete json list between two appends, even if the program is
+  killed. Files opened in append mode (``"ab"``) are
+  still only complete after ``close()``.
+  For a file object given by the caller, ``append`` now returns once the
+  element is written, so that the caller can close its file at any time
+* change: iterating over a file (``for element in Decoder(file)`` or
+  ``load(file, iterator=True)``) whose list is truncated or malformed raises
+  ``JSONDecodeError`` after the last complete element, instead of ending as if
+  the file were complete. A number cut by the end of the file is no longer
+  returned. A file being filled by another program can raise it too, if read
+  while an element is being written
+* fix: ``wait_writes`` also waits for the elements appended by an ``Encoder``
+  that is still open
+* fix: an iteration could end or fail early when a read of the file stopped
+  right after the opening bracket
 
 Version 0.4.0
 -------------

@@ -307,12 +307,15 @@ public:
     // referme la liste d'un fichier rempli par `append`. Il est écrit derrière
     // chaque maillon pour que le document soit un json valide, et REPRIS au
     // maillon suivant, qui l'écrase — ce qui, le flux vivant d'un append à
-    // l'autre, ne coûte rien du tout. Rien ne l'ayant suivi, il est encore là,
+    // l'autre, ne coûte rien du tout. Rien ne l'ayant suivi, il est encore là
+    // (dans le tampon, ou déjà écrit : c'est alors l'écrivain qui recule),
     // SAUF si le maillon précédent a échoué en cours de route : le document
     // est alors perdu de toute façon, et on ne recule pas sous le tampon.
     void Recule(size_t size) {
         if ((size_t) (bufferCursor - bufferBegin) >= size)
             bufferCursor -= size;
+        else if (bufferCursor == bufferBegin && ecrivain->reculable())
+            ecrivain->recule(size);
     }
 
     // errno de la première écriture qui a échoué, 0 sinon

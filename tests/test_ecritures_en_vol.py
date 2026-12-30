@@ -8,6 +8,7 @@ import subprocess
 import sys
 import threading
 import time
+import warnings
 
 import pytest
 
@@ -74,36 +75,32 @@ e.close()
 
 
 @POSIX
-def test_append_abandonne_ne_vide_pas_sa_file(tmp_path):
-    # DAT-20 : fp fermé par l'appelant, descripteur repris par un autre
-    # fichier alors que l'écrivain est retenu dans un write() : le reste de sa
-    # file ne doit pas partir dans cet autre fichier
+def test_append_en_echec_ne_vide_pas_sa_file(tmp_path):
+    # DAT-20 : écriture en échec, puis fp fermé par l'appelant et descripteur
+    # repris par un autre fichier : le reste de la file de l'écrivain ne doit
+    # pas partir dans cet autre fichier
     fp = open(str(tmp_path / "liste.json"), "wb")
     e = serializejson.Encoder(fp, index=None)
     e.append(0)
-    # la suite va dans un tube que personne ne lit encore : write() y bloque
+    # la suite va dans un tube : on ne peut y revenir sur le crochet
     lit, bout = os.pipe()
     ecrit = fp.fileno()
     os.dup2(bout, ecrit)
     os.close(bout)
-    e.append(["x" * 1000 + str(i) for i in range(5000)])
-    time.sleep(0.2)              # l'écrivain est retenu : le tube est plein
+    with pytest.raises(OSError):
+        e.append(["x" * 1000 + str(i) for i in range(5000)])
+    os.close(lit)
     fp.close()
     q = str(tmp_path / "autre.txt")
     autre = open(q, "wb")
     if autre.fileno() != ecrit:
         autre.close()
-        os.close(lit)
         pytest.skip("descripteur non repris")
-    # un processus, pas un fil : l'abandon joint l'écrivain GIL tenu
-    lecteur = subprocess.Popen(["sh", "-c", "sleep 1; cat > /dev/null"],
-                               stdin=lit)
-    os.close(lit)
-    with pytest.warns(ResourceWarning):
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", ResourceWarning)
         del e
         gc.collect()
     autre.close()
-    assert lecteur.wait(20) == 0
     assert os.path.getsize(q) == 0
 
 

@@ -272,6 +272,7 @@ or dump with ``disk_write_mode="blocking"``.
     encoder = serializejson.Encoder("my_list.json",indent = None)
     for elt in range(3):
         encoder.append(elt)
+    serializejson.wait_writes()
     print(open("my_list.json").read())
     for elt in serializejson.Decoder("my_list.json"):
         print(elt)

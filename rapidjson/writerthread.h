@@ -201,6 +201,8 @@ struct Bloc {
     Etat etat;
     char* trame;                         // trame compressée, au fil de l'émettre
     int csize;
+    size_t recul;    // octets déjà écrits que ce bloc écrase (voir recule)
+    bool dernier;    // fin d'un maillon d'append (voir commenceMaillon)
 };
 
 // Ce que taille octets deviennent en base64, guillemets compris.
@@ -261,11 +263,15 @@ public:
         depuisControle = 0;
 #ifdef _WIN32
         debut = 0;
+        // un CRT windows garde O_APPEND pour lui : _O_APPEND n'est posé par
+        // aucune voie de la bibliothèque, un tube rend -1
+        seRepositionne = fd >= 0 && _lseeki64(fd, 0, SEEK_CUR) >= 0;
 #else
         // là où le document commence dans le fichier : ce n'est pas toujours
         // zéro (append se replace derrière le dernier maillon de la liste)
         off_t ou = fd < 0 ? -1 : lseek(fd, 0, SEEK_CUR);
         debut = ou < 0 ? 0 : ou;
+        seRepositionne = ou >= 0 && !(fcntl(fd, F_GETFL) & O_APPEND);
 #endif
         fini = false;
         pose = false;
@@ -371,6 +377,10 @@ public:
             std::unique_lock<std::mutex> verrou(m);
             file.push_back(Bloc{data, taille, mode, ref,
                                 (size_t) debut + pousses});
+            file.back().recul = recul;
+            recul = 0;
+            file.back().dernier = dernier;
+            dernier = false;
             octets += taille;
         }
         aBloc.notify_one();
@@ -449,6 +459,45 @@ public:
     // fois ENCODÉS (base64 compris) : c'est ce qui permet à l'écrivain d'indexer
     // ce qu'il écrit sans jamais supposer où il écrit.
     size_t depose() const { return (size_t) debut + pousses; }
+
+    // Le prochain bloc écrasera les `n` derniers octets déjà partis : le
+    // crochet fermant d'une liste remplie par append, écrit derrière chaque
+    // maillon. Une seule écriture porte « ,maillon] » : jamais de troncature,
+    // le fichier reste complet jusqu'à elle. Ce bloc est toujours Brut : la
+    // virgule est dans le tampon, vidé avant tout bloc d'un autre mode.
+    void recule(size_t n) {
+        recul = n;
+        pousses -= n;
+    }
+
+    // Un maillon d'append est entier : compté parmi les écritures en vol
+    // jusqu'à ce que le fil ait écrit le bloc qui le finit, pour que
+    // wait_writes l'attende alors que l'écrivain, lui, reste en place.
+    void commenceMaillon() {
+        std::unique_lock<std::mutex> verrou(enVol().m);
+        enVol().nombre += 1;
+    }
+
+    // À appeler avant puis après le vidage qui pousse le dernier bloc. Le
+    // tampon s'était rempli pile : un bloc vide porte la marque.
+    void marqueDernier() { dernier = true; }
+    void finitMaillon() {
+        if (dernier)
+            pousse(nullptr, 0);
+    }
+
+    // Le maillon est posé, ou ne le sera jamais (échec en cours de route).
+    static void poseMaillon() {
+        {
+            std::unique_lock<std::mutex> verrou(enVol().m);
+            enVol().nombre -= 1;
+        }
+        enVol().vide.notify_all();
+    }
+
+    // recule() possible : ni tube, ni descripteur en O_APPEND (qui écrirait
+    // en fin de fichier quoi qu'on fasse)
+    bool reculable() const { return seRepositionne; }
 
     // Ce que les blocs Echappe ont ajouté au compte brut : (posBrut du bloc,
     // octets d'expansion), dans l'ordre du flux. Une position d'index p en
@@ -746,7 +795,9 @@ private:
                 rate = ecrit(sortie, n + 2);
                 deltas.push_back({bloc.posBrut, n + 2});
             } else {
-                rate = ecrit(bloc.data, bloc.taille);
+                rate = bloc.recul ? replace(bloc.recul) : 0;
+                if (rate == 0)
+                    rate = ecrit(bloc.data, bloc.taille);
             }
             if (bloc.ref != nullptr) {
                 // tampon interne d'un objet python : rien à libérer ici, la
@@ -763,6 +814,8 @@ private:
                     err = rate;
             }
             aVide.notify_all();          // le frein attend cette descente
+            if (bloc.dernier)
+                poseMaillon();
         }
         // DAT-11 : le document est parti dans un voisin du même dossier ; il ne
         // remplace la cible qu'entier ET sur le disque (fdatasync avant
@@ -1093,12 +1146,26 @@ private:
         return 0;
     }
 
+    // Se replace devant les `n` derniers octets écrits (voir recule)
+    int replace(size_t n) {
+        if (erreur())
+            return 0;
+#ifdef _WIN32
+        return _lseeki64(fd, -(__int64) n, SEEK_CUR) < 0 ? errno : 0;
+#else
+        return lseek(fd, -(off_t) n, SEEK_CUR) < 0 ? errno : 0;
+#endif
+    }
+
     int fd;
 #ifndef _WIN32
     pid_t pid;                           // le processus qui a lancé les fils
 #endif
     int err;                             // sous m
     off_t debut;                         // où le document commence
+    bool seRepositionne;                 // voir reculable
+    size_t recul = 0;                    // au déposant seul : voir recule
+    bool dernier = false;                // au déposant seul : marqueDernier
     size_t octets;                       // poids de la file, sous m
     size_t pousses;                      // tout ce qui a été déposé
     size_t depuisControle;               // au déposant seul : pas de verrou

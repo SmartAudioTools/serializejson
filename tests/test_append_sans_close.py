@@ -110,7 +110,7 @@ def test_fp_ferme_par_l_appelant_n_ecrit_nulle_part(tmp_path):
 
 
 def test_close_en_echec_ne_range_pas_d_index(tmp_path):
-    # close() qui échoue (descripteur fermé sous l'encodeur) : la destruction
+    # append() qui échoue (descripteur fermé sous l'encodeur) : la destruction
     # ne doit ni réécrire ni ranger un index dans le document tronqué
     p = str(tmp_path / "liste.json")
     e = serializejson.Encoder(p, index_threshold=1)
@@ -126,6 +126,7 @@ def test_close_en_echec_ne_range_pas_d_index(tmp_path):
     os.dup2(nul, e.fp.fileno())
     os.close(nul)
     with pytest.raises(OSError):
+        e.append(1)
         e.close()
     del e
     gc.collect()

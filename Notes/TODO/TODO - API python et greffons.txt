@@ -90,10 +90,18 @@ urgence avec les items par ordre décroissant d'urgence ».
     s'écrit {"cible": …, "lien": {"__class__": …, "__init__": {"$ref": "root[0]['cible']"}}} : le constructeur reçoit le
     marqueur (TypeError « unexpected keyword argument '$ref' »). load() et loads() de la liste entière sont justes.
 
-[A FAIRE - 30/12/2026] Itération : fichier mal formé accepté sans erreur [API-20]
+[FAIT W13 - 30/12/2026] Itération : fichier mal formé accepté sans erreur [API-20]
     Trouvé par W13 en testant DAT-24, exécuté, préexistant. Là où load() lève JSONDecodeError, load(iterator=True) rend
     [1, [2]] pour « [1]\n[2] », [1] pour « [1]] » et [1, 2] pour « [1,2 » (liste coupée). Aucun élément perdu, mais un
     fichier tronqué passe pour complet. À décider : lever à la fin, ou garder (lecture d'un fichier en cours d'append).
+    Un nombre coupé (« [1,23 » pour « [1,234] ») est rendu comme 23, et « [1,{"a":2] » rend 1 en silence.
+    Décidé par Baptiste (30/12/2026, 16 h 15) : tous les éléments complets sont rendus, puis une ERREUR à la fin.
+
+[FAIT W13 - 30/12/2026] Encoder.append : écrire le « ] » à chaque ajout, comme serializejson.append [API-23]
+    Baptiste (30/12/2026) : « pourquoi ne pas addapter Encoder pour faire la meme chose ? que serializejson.append ? »,
+    puis choix « Écrire le ] à chaque ajout », par défaut. L'élément suivant s'écrit par-dessus le « ] », sans fermer.
+    À couvrir : append en échec, index après arrêt brutal, compression différée, flux non repositionnable, wasm,
+    lecture pendant l'écriture (4 json invalides vus au prototype). Docstring d'append fausse aujourd'hui.
 
 [A FAIRE - 30/12/2026] Itération abandonnée pendant une lecture d'avance : fil et fichier ouverts jusqu'au gc suivant [API-21]
     Trouvé par W13 (échec isolé de test_iterator_abandon_ne_fuit_pas en 3.14 sous charge), exécuté, préexistant. Le
@@ -108,3 +116,21 @@ urgence avec les items par ordre décroissant d'urgence ».
 [A FAIRE - 30/12/2026] load(Path, iterator=True) refusé [API-22]
     Trouvé par W13 en écrivant un test, exécuté, préexistant. « not yet able to load_iter on <class PosixPath> » ; avec
     str(chemin), ou sans iterator, la lecture marche.
+
+[A FAIRE - 30/12/2026] Itération : ce que load() refuse et que l'itération accepte encore, et l'inverse [API-24]
+    Trouvé par W13 en codant API-20, exécuté, préexistant. Séparateurs fautifs tolérés : « [1 2] », « [,1] », « [1,,2] »,
+    « [1,2,] » s'itèrent sans erreur, load() les refuse. À l'inverse, un fichier à BOM se lit par load() mais pas par
+    l'itération.
+
+[A FAIRE - 30/12/2026] append et dump ne mettent pas en page pareil les scalaires et les bytes [API-25]
+    Trouvé par W13 en codant API-23, exécuté, préexistant (identique à 7dc7b13). Liste de scalaires : « [\n\t0, » par
+    append contre « [0,1] » par dump ; bytes : « \n}\n] » contre « \n\t}\n] ». Cosmétique, la relecture est la même.
+
+[A FAIRE - 30/12/2026] Encoder.append dans un fichier ouvert en "ab" : aucun élément écrit avant close() [API-26]
+    Trouvé à la relecture d'API-23, exécuté (3.13), préexistant. Trois append avec wait_writes : le fichier ne contient
+    que « [ ». Programme tué : tout le tampon (64 Ko) est perdu. Piste : vider le tampon après l'élément, le « ] » seul
+    attendant close().
+
+[A FAIRE - 30/12/2026] append : mémoire pleine au dépôt du dernier bloc, wait_writes peut attendre sans fin [FIL-20]
+    Trouvé à la relecture d'API-23, lu seulement, très improbable. L'exception laisse `dernier` levé dans WriterThread :
+    le maillon est décompté deux fois. Piste : le remettre à faux dans le rattrapage.

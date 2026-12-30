@@ -11371,8 +11371,8 @@ sj_append_abandonne(EncoderObject* e)
 }
 
 // Vide le tampon de la liste remplie par appends, puis détruit son écrivain.
-// Le crochet fermant y dort depuis le dernier maillon : c'est ici, et
-// seulement ici, que le fichier devient un json complet. Le descripteur est
+// Le crochet fermant est parti avec le dernier maillon, sauf vers un tube ou
+// un O_APPEND, où il dort dans le tampon jusqu'ici. Le descripteur est
 // celui de l'appelant (l'écrivain d'un append n'est jamais lâché, donc pas de
 // dup), et l'écrivain ne le referme pas. Rend un errno, 0 si tout va bien.
 static int
@@ -11544,10 +11544,10 @@ do_fd_encode(PyObject* value, int fd, size_t chunkSize, bool bloquant,
             *app->flux = flux;
         }
     } else {
-        // le crochet fermant du maillon précédent dort encore dans le tampon :
-        // le maillon qui vient l'écrase
+        // le maillon qui vient écrase le crochet fermant du précédent
         flux->Recule((size_t) app->finLen);
     }
+    bool enCours = false;       // maillon compté, pas encore confié au fil
     PyObject* result;
     int erreur;
     // FIL-2 (relecture) : une exception C++ du corps (bad_alloc de agrandit,
@@ -11610,11 +11610,25 @@ do_fd_encode(PyObject* value, int fd, size_t chunkSize, bool bloquant,
                 app->index->swap(index.texte);
             // le crochet fermant vient DERRIÈRE l'élément, donc après que sa
             // borne de fin a été relevée : le document est un json complet dès
-            // qu'il est posé, sans que l'index s'en trouve décalé. Il DORT
-            // dans le tampon jusqu'à la fermeture, ou jusqu'au maillon suivant
-            // qui l'écrase — l'écrire coûterait un write(2) par maillon
-            if (result != nullptr && app->finLen)
+            // qu'il est posé, sans que l'index s'en trouve décalé. Il part
+            // avec le maillon (API-23) : un programme tué entre deux appends
+            // laisse une liste fermée. Un write(2) par maillon, sauf là où le
+            // suivant ne pourrait pas l'écraser (tube, O_APPEND) : il dort
+            // alors dans le tampon jusqu'au suivant ou à la fermeture
+            if (result != nullptr && app->finLen) {
                 os.RawValue(app->fin, (size_t) app->finLen);
+                if (ecrivain->reculable()) {
+                    // compté ici seulement : plus tôt, le code python de
+                    // l'élément (__reduce__, ramassage) qui attendrait les
+                    // écritures attendrait son propre maillon
+                    ecrivain->commenceMaillon();
+                    enCours = true;
+                    ecrivain->marqueDernier();
+                    os.Flush();
+                    ecrivain->finitMaillon();
+                    enCours = false;
+                }
+            }
         }
         if (indexOu != nullptr && result != nullptr) {
             // l'écrivain range l'index lui-même, son dernier octet posé : dump
@@ -11648,6 +11662,8 @@ do_fd_encode(PyObject* value, int fd, size_t chunkSize, bool bloquant,
     }
     if (rateCpp && !PyErr_Occurred())
         PyErr_NoMemory();
+    if (enCours)
+        WriterThread::poseMaillon();
     if (persistant) {
         // l'écrivain et son tampon restent en place pour le maillon suivant ;
         // c'est la fermeture de la liste qui les vide et les détruit
@@ -12940,7 +12956,9 @@ sj_scan_appended(PyObject* Py_UNUSED(module), PyObject* args)
                 if (in_squares > 1)
                     in_object = 1;
                 else
-                    in_chunk_start = (i + 1) % n;
+                    // pas de modulo : un tampon qui finit sur ce crochet
+                    // le rendait comme début du premier élément
+                    in_chunk_start = i + 1;
             } else {                // ']'
                 in_squares--;
                 check = 1;

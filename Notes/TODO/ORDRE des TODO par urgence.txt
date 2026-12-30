@@ -35,9 +35,12 @@ fausse > défaut atteint par l'API usuelle > robustesse rare > outillage > propr
    DAT-26  renvoi brut laissé en silence dans un tuple
    DAT-27  encoder(obj, fp=flux) et fork pendant un append
    API-19  itération : arrêt après une erreur de lecture d'un élément
-   API-20  itération : fichier mal formé ou tronqué accepté sans erreur
    API-21  itération abandonnée : fil et fichier ouverts jusqu'au gc suivant
    API-22  load(Path, iterator=True) refusé
+   API-26  Encoder.append dans un fichier ouvert en "ab" : rien d'écrit avant close()
+   FIL-20  append : mémoire pleine au dépôt, wait_writes sans fin (lu, jamais vu)
+   API-24  itération : séparateurs fautifs tolérés, fichier à BOM refusé
+   API-25  mise en page différente entre append et dump (cosmétique)
    DAT-4   numpy ordre d'octets inverse
    DAT-11  dump tronque l'original avant de sérialiser
    DAT-5   clé contenant ']

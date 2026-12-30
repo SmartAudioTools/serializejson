@@ -515,12 +515,14 @@ etat_sans_defauts = getattr(rapidjson, "etat_sans_defauts", None)
 
 def wait_writes():
     """
-    Wait until the files dumped in `"fast_release"` mode are on the disk.
+    Wait until the files dumped in `"fast_release"` mode, and the elements
+    already given to `Encoder.append`, are on the disk.
 
     `load`, `index` and `paths` already do it for you: this is only needed
     before handing a file over to something else — another process, `os.stat`,
     a copy — or before an interpreter that would end without `atexit` running.
-    Raise the `OSError` of a write that failed after `dump` returned.
+    Raise the `OSError` of a write that failed after `dump` returned (the one
+    of an `append` is raised by the next `append` or by `close`).
     """
     _attend_ecritures()
 
@@ -1726,10 +1728,17 @@ class Encoder(rapidjson.Encoder):
         """
         Append object into json file.
 
-        The file stays a valid json list, byte-for-byte identical to what
-        the direct serialization of the complete list would produce. It can
-        be reloaded in one call with `load()`, or element by element with
-        `for element in Decoder(file)`.
+        The closing bracket is written with each element, over the previous
+        one: between two appends the file is a complete json list, even
+        if the program is killed. While an element is being written, it is
+        not. For a path, writing goes on in the background after the return of
+        append(): `serializejson.wait_writes()` waits for it. For a file
+        object, append() returns once the element is written. Exception: a file
+        opened in append mode ("ab") is only complete after `close()`: until
+        then, elements and bracket may still be in memory.
+
+        The file can be reloaded in one call with `load()`, or element by
+        element with `for element in Decoder(file)`.
 
         Args:
             obj: object to dump.
@@ -1739,10 +1748,11 @@ class Encoder(rapidjson.Encoder):
             close :
                 - `True` the file will be closed afterappend and reopen at the next append
                 - `False` (by default) the file will be kepped open for the next append.
-                Call `encoder.close()` when done: it writes the closing bracket
-                and the index. If it is forgotten, the destruction of the encoder
-                (or the end of the interpreter) closes the list on a best-effort
-                basis, warning with ResourceWarning on failure.
+                Call `encoder.close()` when done: it waits for the writing,
+                raises its errors and writes the index. If it is forgotten, the
+                destruction of the encoder (or the end of the interpreter) does
+                it on a best-effort basis, warning with ResourceWarning on
+                failure.
 
 
         """
@@ -1766,10 +1776,10 @@ class Encoder(rapidjson.Encoder):
             self._termine_append(leve=True)
         reprise = self._append_fd is not None and suite
         if reprise:
-            # le tampon C tient la liste ouverte : le crochet fermant y dort
-            # encore, et le maillon qui vient l'écrase. Rien à rouvrir, rien à
-            # relire, rien à tronquer — c'est tout ce qui sépare cette voie du
-            # détour python qu'elle remplace
+            # l'écrivain C tient la liste ouverte : le maillon qui vient écrase
+            # le crochet fermant. Rien à rouvrir, rien à relire, rien à
+            # tronquer — c'est tout ce qui sépare cette voie du détour python
+            # qu'elle remplace
             fp, fd = self.fp, self._append_fd
             coupe = None
         else:
@@ -1849,6 +1859,12 @@ class Encoder(rapidjson.Encoder):
             debut = b"" if not reprise else b"," if plat else \
                 b",\n" + _append_indent_unit(self.indent).encode()
             fin = (b"]", 0) if plat else (b"\n]", 1)
+            # le fichier de l'appelant se referme quand il veut, et son
+            # descripteur repart à un autre fichier : tout y est posé au
+            # retour, crochet compris (API-23). Sauf "ab" : le tampon n'y est
+            # vidé que plein, ou à close()
+            bloque = (self.disk_write_mode == "blocking"
+                      or fp is not getattr(self, "_fp_a_nous", None))
             if rang < 0:
                 d["_append_ref_relatif"] = False
             # _append_ecrit déplié : réemballer les arguments se paierait à
@@ -1857,7 +1873,7 @@ class Encoder(rapidjson.Encoder):
             try:
                 self.__call__(
                     obj, fp=fp, chunk_size=self.chunk_size, fd=fd,
-                    blocking_write=self.disk_write_mode == "blocking",
+                    blocking_write=bloque,
                     index_threshold=(self.index_threshold
                                      if self._append_index_tenu else 0),
                     append=(rang, debut) + fin)
@@ -1887,7 +1903,7 @@ class Encoder(rapidjson.Encoder):
                     fp.seek(depart)
                     self._append_ecrit(
                         obj, garde, fp=fp, chunk_size=self.chunk_size, fd=fd,
-                        blocking_write=self.disk_write_mode == "blocking",
+                        blocking_write=bloque,
                         index_threshold=0, append=(garde, b"") + fin)
                 except BaseException:
                     self._append_repare(coupe, garde)
@@ -3555,6 +3571,8 @@ class Decoder(rapidjson.Decoder):
         return loaded
 
     def __iter__(self):
+        # sans quoi un fichier qu'on écrit encore passerait pour coupé
+        _attend_ecritures()
         # une itération précédente encore en vol rendrait son fil orphelin
         # sur l'ancien fichier : l'arrêter avant de rouvrir
         self._avance_arrete()
@@ -3586,6 +3604,7 @@ class Decoder(rapidjson.Decoder):
             # pas de « [ » d'ouverture à attendre : sans quoi le premier venu,
             # à l'intérieur d'un document, passait pour elle
             self.file_iter.in_squares = 1
+            self.file_iter.liste = False
         # lecture d'avance ADAPTATIVE : la voie directe mesure ses décodages,
         # et le fil (_LectureAvance) ne s'engage que si leur moyenne dépasse
         # le seuil — les listes de petits maillons ne paient ni fil ni
@@ -3933,14 +3952,28 @@ class Decoder(rapidjson.Decoder):
                 ref_rang=self._ref_rang
             )
         except rapidjson.JSONDecodeError as error:
-            self.file_iter.close()
+            defaut = self.file_iter.termine()
+            if defaut:
+                raise rapidjson.JSONDecodeError(
+                    defaut % self._ref_rang if self._ref_rang >= 0
+                    else defaut) from None
             if error.args[0].endswith("The document is empty."):
                 raise StopIteration
             else:
                 raise
+        except Exception:
+            # classe non autorisée... : le lecteur est resté au milieu du
+            # maillon, l'itération s'arrête sur cette erreur
+            self.file_iter.termine()
+            raise
         finally:
             rapidjson._params_pose(precedents)
         rang = self._ref_rang
+        if self.file_iter.in_simple and rang >= 0:
+            # API-20 : ni virgule ni crochet derrière cette valeur simple, le
+            # fichier s'arrête là. « 23 » est peut-être le début de « 234 »
+            raise rapidjson.JSONDecodeError(
+                self.file_iter.termine() % rang)
         if rang >= 0:
             # avant toute erreur de résolution : l'itération peut continuer
             self._ref_rang += 1
@@ -5192,6 +5225,10 @@ class _json_object_file_iterator(io.FileIO):
         self.in_chunk_start = 0
         self.s = None
         self.ranges = None
+        self.liste = True       # False : suite de documents, sans crochets
+        self.fini = False       # crochet fermant vu : plus rien à rendre
+        self.epuise = False     # fin du fichier atteinte
+        self.defaut = None
         # s = io.FileIO.read(self, 1)
         # if s not in (b"[", "["):
         #    raise Exception('the json data must start with "["')
@@ -5205,6 +5242,50 @@ class _json_object_file_iterator(io.FileIO):
             self.interesting = set('\\"{}[]')
             self.separators = set(", \t\n\r")
             self.chars = list('\\"{}[]')
+
+    _FERMANT_EN_TROP = "unexpected ']' or '}' after a document"
+    _MAL_FORME = "malformed json list (element %d)"
+    _SUITE = "unexpected data after the end of the json list (%d elements)"
+    _COUPE = ("the json list is not closed: the file is truncated, or still"
+              " being written (the first %d elements are complete)")
+
+    def _referme(self, s, ou, entier=True):
+        # API-20 : crochet fermant en s[ou], derrière un élément entier ou
+        # non. Rien ne doit le suivre, comme pour load()
+        self.fini = True
+        if not self.liste:
+            self.defaut = self._FERMANT_EN_TROP
+            return
+        if not entier:
+            self.defaut = self._MAL_FORME
+            return
+        place = io.FileIO.tell(self) - len(s) + ou
+        suite = s[ou + 1:].lstrip(b" \t\n\r")
+        while not suite:
+            s = io.FileIO.read(self, 65536)
+            if not s:
+                return
+            suite = s.lstrip(b" \t\n\r")
+        if suite[:1] == b"/":
+            return      # l'index de la forme "comment"
+        io.FileIO.seek(self, place)
+        if io.FileIO.read(self, 1) == b"]":
+            self.defaut = self._SUITE
+        # sinon un append a écrasé ce crochet pendant la lecture : la liste
+        # était complète quand on l'a lue
+
+    def termine(self):
+        # fin de l'itération : ce qui n'allait pas dans le fichier, une fois.
+        # Ni fin de fichier ni crochet : le parseur s'est arrêté sur un octet
+        # nul (fichier à queue de zéros après une coupure de courant)
+        defaut = self.defaut
+        if defaut is None and self.liste and not self.fini:
+            defaut = self._COUPE if self.epuise else self._MAL_FORME
+        self.defaut = None
+        self.fini = True
+        self.in_simple = False
+        self.close()
+        return defaut
 
     _MOTIF_MAILLON = re.compile(r"root\[\d+\]$")
 
@@ -5239,6 +5320,8 @@ class _json_object_file_iterator(io.FileIO):
             self.shedule_break = False
             # print("read(1): empty")
             return ""
+        if self.fini:
+            return b""
         # tampon bytes : machine à états portée en C (~200x plus rapide que
         # la boucle Python ci-dessous, conservée pour le mode texte)
         if self.in_chunk_start == 0:
@@ -5263,6 +5346,7 @@ class _json_object_file_iterator(io.FileIO):
         else:
             s = self.s
         if not s:
+            self.epuise = True
             return s
         etait_simple = self.in_simple
         if isinstance(s, bytes):
@@ -5288,6 +5372,8 @@ class _json_object_file_iterator(io.FileIO):
         return self.read(size)
 
     def _scan_c(self, s):
+        depuis = self.in_chunk_start
+        dedans = self.in_object
         (
             ret_start,
             ret_end,
@@ -5312,7 +5398,16 @@ class _json_object_file_iterator(io.FileIO):
         if shedule_break:
             self.shedule_break = True
         if ret_start == -1:
-            return None     # fin de la liste json
+            # fin de la liste json : rien d'autre que des séparateurs (et le
+            # crochet ouvrant) depuis l'élément précédent, sinon « {"a":2] »
+            ou = s.find(b"]", depuis)
+            self._referme(s, ou, not dedans and s[depuis:ou].strip(
+                b", \t\n\r") in (b"", b"["))
+            return None
+        if (s[ret_end:ret_end + 1] == b"]"
+                and self.in_chunk_start == (ret_end + 1) % len(s)):
+            # une valeur simple finit sur son terminateur, consommé avec elle
+            self._referme(s, ret_end)
         return s[ret_start:ret_end]
 
     def _read_python(self, s):
@@ -5381,7 +5476,7 @@ class _json_object_file_iterator(io.FileIO):
                     if in_squares > 1:
                         in_object = True
                     else:
-                        in_chunk_start = (i + 1) % len(s)
+                        in_chunk_start = i + 1
                 elif ch == square_close:  # ]
                     in_squares -= 1
                     check = True

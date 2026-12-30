@@ -76,7 +76,7 @@ def test_scanner_c_identique_boucle_python(chemin):
         while vides < 50:
             ca = a.read(taille)
             cb = b.read(taille)
-            assert ca == cb
+            assert (ca or b"") == (cb or b"")
             assert etat(a) == etat(b)
             vides = vides + 1 if ca in ("", b"") else 0
         a.close()
