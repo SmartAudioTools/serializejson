@@ -200,8 +200,10 @@ def test_aller_retour_fichier_sans_index(tmp_path):
     serializejson.wait_writes()
     assert os.path.exists(sidecar)
     serializejson.dump(DOC, chemin, encryption_key="secret")
+    # dump vers un chemin : asynchrone ; l'index part APRÈS le renommage, un
+    # échec laisse l'original avec le sien (DAT-17)
+    serializejson.wait_writes()
     assert not os.path.exists(sidecar)
-    serializejson.wait_writes()  # dump vers un chemin : asynchrone
     brut = open(chemin, "rb").read()
     assert brut.startswith(b"age-encryption.org/v1\n")
     assert b"alpha" not in brut
@@ -586,6 +588,9 @@ def test_work_factor_14_tient_en_16_mio():
     if not Path("/proc/self/clear_refs").exists():
         pytest.skip("VmHWM : Linux seulement")
     script = textwrap.dedent("""
+        import sys
+        sys.path.insert(0, %r)
+        import conftest  # le module compilé que testent les autres tests
         from serializejson import _encryption
         def pic():
             return next(int(l.split()[1]) for l in open("/proc/self/status") if l.startswith("VmHWM"))
@@ -595,7 +600,8 @@ def test_work_factor_14_tient_en_16_mio():
         _encryption.encrypt(b"x", "cle")
         print(pic() - avant)
     """)
-    pics = {n: int(subprocess.run([sys.executable, "-c", script % n], capture_output=True, text=True,
+    ici = str(Path(__file__).resolve().parent)
+    pics = {n: int(subprocess.run([sys.executable, "-c", script % (ici, n)], capture_output=True, text=True,
                                   check=True).stdout) / 1024 for n in (14, 18)}  # Mio
     assert 12 <= pics[14] <= 24, pics
     assert pics[18] >= 200, pics

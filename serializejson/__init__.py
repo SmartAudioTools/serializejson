@@ -31,9 +31,11 @@ safe, interoperable and human-readable replacement for `pickle`.
 
 .. warning::
 
-    A "__class__" key in a plain dict is escaped when dumping, but not in a
-    ``serializejson.dotdict``: a dotdict holding this key is read back as an
-    object. Do not let a user choose the keys of a dotdict you dump.
+    A "__class__" key in a dict or in a ``serializejson.dotdict`` is data: it
+    is escaped when dumping, and read back as a key. Only the dotdicts that
+    ``load`` makes from objects of unauthorized classes
+    (``unauthorized_classes_as_dict=True, dotdict=True``) are written back as
+    these objects.
 
 - Author: Baptiste de La Gorce <contact@smartaudiotools.com>
 - PyPI: https://pypi.org/project/serializejson
@@ -75,6 +77,20 @@ except ImportError:
     import sys as _sys
 
     _sys.modules[__name__ + ".rapidjson"] = rapidjson
+
+# Numéro d'interface entre ce paquet et son module compilé (PUB-11) : le même
+# dans rapidjson.cpp (SJ_INTERFACE). L'augmenter des DEUX côtés dès qu'un
+# changement du C et du Python ne vont pas l'un sans l'autre.
+_INTERFACE = 1
+if getattr(rapidjson, "_sj_interface", None) != _INTERFACE:
+    raise ImportError(
+        "serializejson: the compiled module %s does not match this version of "
+        "the package (internal interface %s, expected %s). Reinstall "
+        "serializejson, or in a source tree rebuild rapidjson/ and replace the "
+        "copies serializejson/rapidjson*.so with the new files."
+        % (getattr(rapidjson, "__file__", None) or "rapidjson",
+           getattr(rapidjson, "_sj_interface", "missing"), _INTERFACE)
+    )
 import gc
 import copyreg
 import atexit
@@ -574,6 +590,19 @@ def _ferme_appends_ouverts():
 
 
 atexit.register(_ferme_appends_ouverts)
+
+
+def _appends_apres_fork():
+    # DAT-19 : la liste reste celle du parent, qui la termine. L'écrivain
+    # hérité n'a pas de fil dans l'enfant : le finir bloquerait sa sortie
+    for enc in list(_appends_ouverts):
+        enc._append_desarme(ecrivain=True)
+        enc._append_pour = None
+    _appends_ouverts.clear()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_appends_apres_fork)
 
 
 def _descripteur(fp):
@@ -1259,7 +1288,7 @@ class Encoder(rapidjson.Encoder):
         # où ira l'index, calculé AVANT d'écrire : donnée à l'écrivain, cette
         # destination lui suffit à le ranger lui-même son dernier octet posé,
         # et dump rend la main sans avoir composé, dégonflé ni écrit le bloc
-        ou = (self._ou_ranger_index(file)
+        ou = (self._ou_ranger_index(file, voisin and voisin[1])
               if fd is not None and not hors_index else None)
         try:
             self.__call__(obj, fp=self.fp, chunk_size=self.chunk_size,
@@ -1292,7 +1321,7 @@ class Encoder(rapidjson.Encoder):
         if ou is None and not hors_index:
             self._index_apres_ecriture(file)
 
-    def _ou_ranger_index(self, file):
+    def _ou_ranger_index(self, file, reel=None):
         # l'écrivain ne range seul que là où tout est réuni : un index demandé,
         # d'une forme connue, et un fichier NOMMÉ dont les octets du json sont
         # ceux du fichier. Partout ailleurs c'est _index_apres_ecriture qui
@@ -1304,8 +1333,9 @@ class Encoder(rapidjson.Encoder):
         chemin = self._chemin_index(file)
         if chemin is None:
             return None
-        return (chemin, indexation.chemin_sidecar(chemin),
-                self.index == "sidecar")
+        # le document par son chemin RÉEL : la clé de _index_en_vol (DAT-18)
+        return (reel or os.path.realpath(chemin),
+                indexation.chemin_sidecar(chemin), self.index == "sidecar")
 
     @staticmethod
     def _chemin_index(file):
@@ -1316,7 +1346,12 @@ class Encoder(rapidjson.Encoder):
         chemin = (file if isinstance(file, str)
                   else getattr(file, "name", None)
                   if isinstance(file, _FLUX_A_DESCRIPTEUR) else None)
-        return chemin if isinstance(chemin, str) else None
+        if not isinstance(chemin, str):
+            return None
+        # complété tout de suite : l'index se range plus tard, dans le fil ou à
+        # la fermeture, et le dossier courant peut avoir changé d'ici là. Sans
+        # résoudre les liens : le sidecar est à côté du nom donné
+        return chemin if os.path.isabs(chemin) else os.path.join(os.getcwd(), chemin)
 
     def _index_apres_ecriture(self, file):
         # ce qui reste à faire quand l'écrivain n'a pas pu s'en charger : le
@@ -1468,7 +1503,7 @@ class Encoder(rapidjson.Encoder):
         _attend_ecritures()
         if self._append_index_tenu:
             self._index_append_range(
-                (chemin, indexation.chemin_sidecar(chemin),
+                (os.path.realpath(chemin), indexation.chemin_sidecar(chemin),
                  self.index == "sidecar"),
                 self.index_threshold,
                 self.disk_write_mode == "blocking")
@@ -1748,11 +1783,7 @@ class Encoder(rapidjson.Encoder):
             else:
                 path = self.json_path_from_id(path_id)
             if path is None:
-                raise ValueError(
-                    "serializejson : Reference to an object that is not in "
-                    f"the document (type {type(inst.obj).__name__}) — it must "
-                    "be serialized before being referenced"
-                )
+                raise _reference_hors_document(inst)
             return rapidjson.RawString(
                 '{"$ref": "%s%s"}'
                 % (self._echappe_chemin_ref(path), inst.sup_str))
@@ -1963,6 +1994,7 @@ class Encoder(rapidjson.Encoder):
                 or class_ in dispatch_table
                 or class_ is Reference
                 or class_ is dotdict
+                or class_ is _ObjetEnDotdict
                 or hasattr(class_, "__serializejson__")
                 or class_.__reduce_ex__ is not object.__reduce_ex__
                 or class_.__reduce__ is not object.__reduce__
@@ -2031,12 +2063,11 @@ class Encoder(rapidjson.Encoder):
             self.dumped_classes.add(tuple)
             return {"__class__": "tuple", "__new__": list(inst)}
         if type_inst is Reference:
-            return {
-                "$ref": self._get_path(
-                    inst.obj, already_explored=set([id(inst.__dict__)])
-                )
-                + inst.sup_str
-            }
+            path = self._get_path(
+                inst.obj, already_explored=set([id(inst.__dict__)]))
+            if path is None:
+                raise _reference_hors_document(inst)
+            return {"$ref": path + inst.sup_str}
         if use_numpy and type_inst is ndarray and self.numpy_array_to_list:
             return inst.tolist()
         return self._dict_from_instance(inst)
@@ -2114,6 +2145,13 @@ class Encoder(rapidjson.Encoder):
         #                "__items__" : list(inst.items())
         #                }
         if type(inst) is dotdict:
+            inst = dict(inst)
+            if "__class__" in inst or "$ref" in inst:
+                # clés réservées : échappées comme dans un dict (DAT-16)
+                return Encoder._dict_from_instance(self, inst)
+            return inst
+        if type(inst) is _ObjetEnDotdict:
+            # la clé __class__ y est l'étiquette de l'objet, pas une donnée
             return dict(inst)
         class_, initArgs, state, listitems, dictitems, newArgs = tuple_from_instance(
             inst, self.protocol
@@ -2258,7 +2296,8 @@ class Encoder(rapidjson.Encoder):
                 and "default" not in self.__dict__
                 and "_dict_from_instance" not in self.__dict__
                 and "_default_one_line" not in self.__dict__):
-            self.__dict__["_cle_json"] = self._cle_json
+            # par la classe : l'instance peut porter le None ci-dessous
+            self.__dict__["_cle_json"] = cls._cle_json.__get__(self)
         else:
             self.__dict__["_cle_json"] = None
         # la méthode liée _cle_json ferait un cycle (seul le C la lit, sur
@@ -3353,10 +3392,10 @@ class Decoder(rapidjson.Decoder):
             self.not_authorized_classes.add(class_str)
             if self.dotdict:
                 warnings.warn(
-                    f"{class_str} not in authorized_classes leaved as docdict",
+                    f"{class_str} not in authorized_classes leaved as dotdict",
                     Warning,
                 )
-                return dotdict(inst)
+                return _ObjetEnDotdict(inst)
             warnings.warn(
                 f"{class_str} not in authorized_classes leaved as dict", Warning
             )
@@ -3771,14 +3810,13 @@ class _EncodeurChiffre:
             # un dump en clair vers ce chemin peut être encore en vol dans
             # le fil d'écriture, index compris : il finirait APRÈS nous
             rapidjson.wait_writes()
+            # absolu sans normaliser : « lien/../doc.json » n'est pas « doc.json »
+            sidecar = os.path.join(os.getcwd(), indexation.chemin_sidecar(file))
             with _verrou_chemin(file):
+                _verifie_retrait(sidecar)
                 fp, voisin = _ouvre_chiffre(file)
-                # l'index d'un document en clair précédent décrirait sa structure
-                sidecar = indexation.chemin_sidecar(file)
-                if os.path.exists(sidecar):
-                    os.remove(sidecar)
                 args = (clair, self.encryption_key, self.encryption_in_base64, fp,
-                        voisin or None, self.durable)
+                        voisin or None, self.durable, sidecar)
                 if self.disk_write_mode == "blocking":
                     _ecrit_chiffre(*args)
                 else:
@@ -3801,7 +3839,7 @@ class _EncodeurChiffre:
 # chiffrement et l'écriture partent à UN fil, dans l'ordre des dumps. Le
 # chiffrement (libsodium, en C) rend le GIL : l'appelant continue pendant ce temps.
 # _attend_ecritures remplace rapidjson.wait_writes partout où l'on attend.
-_chiffres_en_vol = deque()  # (chemin, futur)
+_chiffres_en_vol = deque()  # (chemin réel, futur)
 _executeur_chiffre = None
 
 
@@ -3819,7 +3857,8 @@ def _en_forme(clair, cle, base64, return_bytes):
     return sortie.encode("ascii") if base64 and return_bytes else sortie
 
 
-def _ecrit_chiffre(clair, cle, base64, fp, voisin=None, durable=False):
+def _ecrit_chiffre(clair, cle, base64, fp, voisin=None, durable=False,
+                   sidecar=None):
     try:
         fp.write(_en_forme(clair, cle, base64, True))
         if voisin is not None:
@@ -3833,6 +3872,15 @@ def _ecrit_chiffre(clair, cle, base64, fp, voisin=None, durable=False):
             _jette_voisin(voisin)
         raise
     fp.close()
+    # l'index d'un document en clair précédent décrirait sa structure ; retiré
+    # APRÈS le renommage : un échec laisse l'original avec son index (DAT-17)
+    if sidecar is not None:
+        try:
+            os.remove(sidecar)
+        except OSError:
+            # absent, ou nom trop long pour avoir jamais existé
+            if os.path.lexists(sidecar):
+                raise
 
 
 # DAT-11 : un verrou par chemin réel, tenu de l'ouverture du voisin jusqu'à
@@ -3896,6 +3944,30 @@ if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=_apres_fork_enfant)
 
 
+def _rename_interdit(dossier, st):
+    # dossier « sticky » (/tmp) : seuls root et les propriétaires du fichier
+    # ou du dossier y remplacent un fichier, même inscriptible par tous
+    if not hasattr(os, "geteuid"):
+        return False
+    moi = os.geteuid()
+    if moi == 0 or st.st_uid == moi:
+        return False
+    parent = os.stat(dossier or os.curdir)
+    return bool(parent.st_mode & stat.S_ISVTX) and parent.st_uid != moi
+
+
+def _verifie_retrait(sidecar):
+    # un index en clair que l'on ne pourra pas retirer resterait à côté du
+    # document chiffré : le dire AVANT d'écrire, l'original intact
+    try:
+        st = os.lstat(sidecar)
+    except OSError:
+        return
+    dossier = os.path.dirname(sidecar)
+    if not os.access(dossier, os.W_OK) or _rename_interdit(dossier, st):
+        raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), sidecar)
+
+
 def _ouvre_chiffre(file):
     """Ouvre de quoi écrire le document entier destiné au chemin `file`.
 
@@ -3907,7 +3979,8 @@ def _ouvre_chiffre(file):
     """
     # un dump chiffré vers ce même chemin encore en vol écrit dans le fichier
     # que l'on va remplacer : il se pose d'abord
-    if _chiffres_en_vol and any(c == file for c, _ in list(_chiffres_en_vol)):
+    cible = os.path.realpath(file)
+    if _chiffres_en_vol and any(c == cible for c, _ in list(_chiffres_en_vol)):
         _attend_chiffres()
     if (file.startswith("/dev/") or file.endswith(os.sep)
             or (os.altsep and file.endswith(os.altsep))):
@@ -3916,7 +3989,6 @@ def _ouvre_chiffre(file):
         # stdout redirigé remplacerait son inode ; « a.json/ » : realpath
         # avale le séparateur. Écrits en place, sans index, comme avant
         return open(file, "wb"), False
-    cible = os.path.realpath(file)
     try:
         st = os.stat(cible)
     except FileNotFoundError:
@@ -3932,12 +4004,22 @@ def _ouvre_chiffre(file):
             raise PermissionError(errno.EACCES, os.strerror(errno.EACCES),
                                   file)
     dossier, nom = os.path.split(cible)
+    en_place = st is not None and _rename_interdit(dossier, st)
     voisin = os.path.join(dossier, _nom_voisin(nom))
     precedent = _derniers_voisins.get(cible)
-    if precedent is not None and os.path.lexists(precedent):
+    if (precedent is not None and os.path.lexists(precedent)
+            or rapidjson._index_en_vol(cible)):
         # un dump de ce processus vers ce chemin est encore en vol : il se
-        # pose d'abord, pour que le dernier dump soit le dernier renommé
+        # pose d'abord, pour que le dernier dump soit le dernier renommé —
+        # et son index avec lui, rangé APRÈS le renommage (DAT-18)
         _attend_ecritures()
+    if en_place:
+        # rien ne signale un dump en place encore en vol : les attendre tous,
+        # « wb » tronquerait le fichier sous l'écrivain précédent
+        _attend_ecritures()
+        # sans O_CREAT : fs.protected_regular le refuse dans un tel dossier
+        return open(file, "wb", opener=lambda chemin, drapeaux: os.open(
+            chemin, drapeaux & ~os.O_CREAT)), None
     try:
         fp = open(voisin, "xb")
     except FileExistsError:
@@ -3948,6 +4030,7 @@ def _ouvre_chiffre(file):
         # dossier où l'on ne peut pas créer (cible inscriptible), ou cible
         # absente là où le voisin échoue : écrite en place, comme avant (sans
         # la garde DAT-11) ; l'erreur naturelle remonte s'il y en a une
+        _attend_ecritures()
         return open(file, "wb"), None
     if len(_derniers_voisins) >= 256:
         # une entrée par chemin distinct : ne garder que les voisins en vol
@@ -3997,7 +4080,8 @@ def _differe_chiffre(args, file):
         from concurrent.futures import ThreadPoolExecutor
         _executeur_chiffre = ThreadPoolExecutor(1, "serializejson-chiffre")
     _chiffres_en_vol.append(
-        (file, _executeur_chiffre.submit(_ecrit_chiffre, *args)))
+        (os.path.realpath(file),
+         _executeur_chiffre.submit(_ecrit_chiffre, *args)))
 
 
 def _attend_chiffres():
@@ -4133,6 +4217,13 @@ def _replace_ref_placeholders(root, placeholders):
                             stack.append(value)
 
 
+def _reference_hors_document(inst):
+    return ValueError(
+        "serializejson : Reference to an object that is not in "
+        f"the document (type {type(inst.obj).__name__}) — it must "
+        "be serialized before being referenced")
+
+
 class dotdict(dict):
     """dot notation access to dictionary attributes"""
 
@@ -4144,6 +4235,12 @@ class dotdict(dict):
 
     __setattr__ = dict.__setitem__
     __delattr__ = dict.__delitem__
+
+
+class _ObjetEnDotdict(dotdict):
+    # objet de classe non autorisée lu avec dotdict=True : se réécrit tel
+    # qu'il a été lu, sa clé __class__ n'est pas échappée (DAT-16)
+    pass
 
 
 def bool_or_set(value):

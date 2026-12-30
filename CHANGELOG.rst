@@ -17,6 +17,35 @@ Unreleased
 * fix: with ``encryption_key``, an error while reading the decrypted document
   is raised as is, instead of being reported as "this document is encrypted:
   pass its password as encryption_key"
+* change: ``dump`` of a whole document to a path writes a temporary file in the
+  same folder and renames it over the target once complete, so an error leaves
+  the previous document intact. The target therefore appears under its name
+  only at the end of the write, where it used to exist as soon as ``dump``
+  returned: before testing that it exists, listing or deleting its folder, call
+  ``serializejson.wait_writes()`` or use ``disk_write_mode="blocking"``
+* fix: two dumps in a row to the same path keep the position index of the last
+  one (a large first index could replace it, and was then ignored)
+* fix: the position index of a document given by a relative path is stored next
+  to it even if the current folder changes before the write ends, where it could
+  overwrite or delete a file of the same name in the new folder
+* fix: a process forked while an ``append`` is open no longer hangs at exit;
+  the list stays the parent's to finish
+* fix: an ``append`` abandoned because its file object was closed by the caller
+  no longer writes its pending bytes to whatever file took over the descriptor
+* fix: a failed encrypted ``dump`` keeps the position index of the document it
+  did not replace
+* fix: ``dump`` over a file owned by another user in a sticky folder (``/tmp``)
+  writes it in place, where renaming is refused
+* fix: an ``Encoder`` no longer keeps the last object it wrote alive
+* fix: a ``"__class__"`` or ``"$ref"`` key in a ``serializejson.dotdict`` is
+  escaped like in a dict, instead of being read back as an object or a
+  reference. Objects of unauthorized classes loaded as dotdicts
+  (``unauthorized_classes_as_dict=True, dotdict=True``) are still written back
+  unchanged
+* fix: ``serializejson.tools.instance`` and the plugins work when called outside
+  ``dump`` and ``load``: they use the default parameters
+* change: importing serializejson with a compiled module from another version
+  raises an ``ImportError`` that names the file, instead of failing later
 * note: ``work_factor`` and ``serializejson.jsonpath`` (json path of a loaded
   object) are reachable but not listed in ``__all__``
 

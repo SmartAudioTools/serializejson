@@ -61,17 +61,17 @@ urgence avec les items par ordre décroissant d'urgence ».
     e.close() le fichier est juste. Piste : vider et fermer dans un finaliseur (weakref.finalize), ou
     documenter close() obligatoire. Préexistant (constaté avant tout correctif du rang 8).
 
-[A FAIRE - 29/12/2026] dotdict avec une clé "__class__" se relit en autre chose [DAT-16]
+[FAIT W13 - 30/12/2026] dotdict avec une clé "__class__" se relit en autre chose [DAT-16]
     W11 29/12 (relevé par le sous-agent DOC-4, reproduit) : dumps(dotdict({"__class__": "set"})) écrit la clé sans
     l'échapper (`_dict_from_instance` fait `return dict(inst)`) et loads rend set(). Un dict ordinaire est échappé.
 
-[A FAIRE - 29/12/2026] Suites de la relecture DAT-11 [DAT-17]
+[FAIT W13 - 30/12/2026] Suites de la relecture DAT-11 [DAT-17]
     W11 29/12 (relecture du Superviseur) : (1) dump chiffré : le sidecar en clair est supprimé AVANT le chiffrement —
     un échec laisse le document intact mais sans index ; le retirer après le renommage. (2) Cible d'un autre
     utilisateur dans un dossier sticky (/tmp) : rename EPERM là où l'écriture en place marchait. (3) `_chiffres_en_vol`
     compare la chaîne brute du chemin, pas son realpath.
 
-[A FAIRE - 29/12/2026] Index sidecar de deux dumps en vol vers le même chemin : rangements non ordonnés [DAT-18]
+[FAIT W13 - 30/12/2026] Index sidecar de deux dumps en vol vers le même chemin : rangements non ordonnés [DAT-18]
     W11 29/12 : deux Encoder.dump successifs vers un même chemin, wait_writes(), puis indexation.lit : sur 300
     couples, 6 fois l'index n'est pas celui du dernier document (dont 2 fois absent). Le renommage du json est
     ordonné (DAT-11), le rangement du sidecar (fil à part, WriterThread(-1).rangeApres) ne l'est pas : celui du
@@ -79,12 +79,12 @@ urgence avec les items par ordre décroissant d'urgence ».
     Piste : chaîner le rangement au renommage du même écrivain, ou dater l'index (taille + mtime du json) et
     refuser de ranger un index périmé.
 
-[A FAIRE - 29/12/2026] os.fork() puis sys.exit(0) dans l'enfant, un append ouvert : l'enfant se bloque [DAT-19]
+[FAIT W13 - 30/12/2026] os.fork() puis sys.exit(0) dans l'enfant, un append ouvert : l'enfant se bloque [DAT-19]
     Relevé du Superviseur 29/12 (relecture DAT-15) : l'atexit de l'enfant termine l'append hérité, dont l'écrivain
     (fil) n'existe pas dans l'enfant. HEAD aussi : pas une régression de DAT-15. Piste : os.register_at_fork
     (after_in_child) qui jette les écrivains hérités sans écrire (_append_jette).
 
-[A FAIRE - 30/12/2026] _append_jette n'écrit plus le tampon, mais les tranches DÉJÀ déposées chez l'écrivain partent [DAT-20]
+[FAIT W13 - 30/12/2026] _append_jette n'écrit plus le tampon, mais les tranches DÉJÀ déposées chez l'écrivain partent [DAT-20]
     Relevé du Superviseur 30/12 (relecture des corrections DAT-15) : termine() (fini=true puis join) draine la file ;
     sur un fp fermé par l'appelant pendant qu'une tranche est en file, elle part sur le descripteur repris. Course
     préexistante à HEAD, limitée à un appelant qui ferme fp pendant l'écriture. Remède : vider la file sans l'écrire.

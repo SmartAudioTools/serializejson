@@ -41,6 +41,7 @@
 #include <deque>
 #include <functional>
 #include <mutex>
+#include <set>
 #include <string>
 #include <sys/types.h>
 #include <thread>
@@ -222,6 +223,8 @@ struct EnVol {
     // références rendues par les threads d'écriture (blocs zéro-copie
     // écrits), à relâcher sous GIL — voir WriterThread::libereRefs
     std::vector<PyObject*> aLiberer;
+    // DAT-18 : documents dont l'index reste à ranger (voir rangeApres)
+    std::multiset<std::string> index;
 };
 
 // Tenu par pointeur, jamais détruit : un enfant de fork en reçoit un NEUF
@@ -267,6 +270,9 @@ public:
         fini = false;
         pose = false;
         tue = false;
+#ifndef _WIN32
+        pid = getpid();
+#endif
         th = std::thread(&WriterThread::boucle, this);
     }
 
@@ -297,10 +303,39 @@ public:
     // l'écriture a déjà raté : un index sur un document tronqué vaut moins que
     // pas d'index. Elle ne doit toucher aucun objet python — comme les blocs,
     // et pour la même raison, elle tourne quand plus personne n'attend.
-    void rangeApres(std::function<int()> tache) {
+    // `document` : le chemin réel du document à indexer. Inscrit jusqu'à la
+    // fin de la tâche : le voisin disparaît au renommage, AVANT ce rangement,
+    // et un second dump vers la même cible doit encore attendre (DAT-18).
+    void rangeApres(std::function<int()> tache, const std::string& document) {
+        {
+            std::unique_lock<std::mutex> verrou(enVol().m);
+            enVol().index.insert(document);
+        }
         std::unique_lock<std::mutex> verrou(m);
         apres = std::move(tache);
+        indexe = document;
     }
+
+    // Un index reste-t-il à ranger pour ce document ?
+    static bool indexEnVol(const std::string& document) {
+        std::unique_lock<std::mutex> verrou(enVol().m);
+        return enVol().index.count(document) != 0;
+    }
+
+    // Hérité d'un fork : ses fils n'existent pas dans ce processus, le joindre
+    // bloquerait à jamais (DAT-19). Il s'abandonne, sans être détruit.
+    bool herite() const {
+#ifdef _WIN32
+        return false;
+#else
+        return pid != getpid();
+#endif
+    }
+
+    // Ce qui reste en file ne sera pas écrit (DAT-20) : `ecrit` laisse passer
+    // les blocs dès qu'une erreur est posée. Seul un write() déjà entamé
+    // s'achève.
+    void jette() { manque(ECANCELED); }
 
     // DAT-11 : le descripteur écrit dans `voisin_`, qui sera renommé sur
     // `cible_` le dernier octet posé (voir boucle). À donner avant de lâcher
@@ -753,10 +788,13 @@ private:
                 efface(voisin.c_str());
         }
         std::function<int()> tache;
+        std::string document;
         {
             std::unique_lock<std::mutex> verrou(m);
             tache.swap(apres);
+            document.swap(indexe);
         }
+        const bool inscrit = bool(tache);
         if (tache && erreur() == 0) {
             // FIL-2 : la tâche de fin (rangement d'index) alloue ; un
             // bad_alloc ici appelait std::terminate depuis le fil
@@ -768,6 +806,12 @@ private:
             }
             if (rate)
                 manque(rate);
+        }
+        if (inscrit) {
+            std::unique_lock<std::mutex> verrou(enVol().m);
+            const auto place = enVol().index.find(document);
+            if (place != enVol().index.end())
+                enVol().index.erase(place);
         }
         if (cctx != nullptr) {
             sj_blosc2_free_ctx(cctx);
@@ -1043,11 +1087,16 @@ private:
             }
             data += ecrits;
             taille -= (size_t) ecrits;
+            if (taille && erreur())
+                return 0;                // jeté entre deux write() (DAT-20)
         }
         return 0;
     }
 
     int fd;
+#ifndef _WIN32
+    pid_t pid;                           // le processus qui a lancé les fils
+#endif
     int err;                             // sous m
     off_t debut;                         // où le document commence
     size_t octets;                       // poids de la file, sous m
@@ -1072,6 +1121,7 @@ private:
     blosc2_context* cctx = nullptr;
     SjCctxKey cctxCle;
     std::function<int()> apres;          // à faire le dernier octet posé, sous m
+    std::string indexe;                  // document de cette tâche, sous m
     std::string voisin;                  // DAT-11 : fichier écrit, à renommer
     std::string cible;                   //          sur celui-ci (sous m)
     bool abandon = false;                // sérialisation ratée, sous m

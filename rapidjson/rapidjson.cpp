@@ -9998,8 +9998,8 @@ typedef struct {
     // son Encoder, et l'Encoder n'étant pas suivi par le ramasse-miettes, la
     // garder ici le rendrait incollectable (mesuré : 50 encodeurs vivants sur
     // 50 au lieu d'un). Le cache vaut tant que la poussée amortie des
-    // paramètres globaux vaut (`_owner is self` : le __setattr__ python la
-    // casse dès qu'un attribut d'instance change) ET que le type n'a pas bougé
+    // paramètres globaux vaut (le __setattr__ python la casse dès qu'un
+    // attribut d'instance change) ET que le type n'a pas bougé
     // (tp_version_tag : une classe repiquée en cours de route, ce que fait un
     // espion de test, doit être vue).
     unsigned char cbAbsents;
@@ -10985,7 +10985,7 @@ encoder_index_append_range(PyObject* self, PyObject* args)
         poseur->rangeApres([ou, chemins]() {
             return sj_index_range_fichier(ou, chemins->data(),
                                           chemins->size());
-        });
+        }, ou.chemin);
         poseur->laisseFiler();
     }
     Py_RETURN_NONE;
@@ -11000,6 +11000,25 @@ encoder_index_append_oublie(PyObject* self, PyObject* Py_UNUSED(unused))
 }
 
 
+// Lâche la liste en cours d'appends sans rien écrire de plus. L'écrivain est
+// joint puis détruit, sauf hérité d'un fork (DAT-19) : ses fils ne sont pas
+// dans ce processus, il est laissé tel quel — le parent, lui, finit la liste.
+static void
+sj_append_abandonne(EncoderObject* e)
+{
+    WriterThread* ecrivain = e->ecrivainAppend;
+    if (ecrivain == nullptr)
+        return;
+    e->ecrivainAppend = nullptr;
+    if (!ecrivain->herite()) {
+        delete e->fluxAppend;
+        ecrivain->jette();       // DAT-20 : la file ne part pas non plus
+        ecrivain->termine();     // comme sj_append_ferme, GIL tenu
+        delete ecrivain;
+    }
+    e->fluxAppend = nullptr;
+}
+
 // Vide le tampon de la liste remplie par appends, puis détruit son écrivain.
 // Le crochet fermant y dort depuis le dernier maillon : c'est ici, et
 // seulement ici, que le fichier devient un json complet. Le descripteur est
@@ -11010,6 +11029,10 @@ sj_append_ferme(EncoderObject* e)
 {
     if (e->ecrivainAppend == nullptr)
         return 0;
+    if (e->ecrivainAppend->herite()) {
+        sj_append_abandonne(e);
+        return 0;
+    }
     e->fluxAppend->Flush();
     const int erreur = e->fluxAppend->Erreur();
     delete e->fluxAppend;
@@ -11038,19 +11061,12 @@ sj_append_ferme(EncoderObject* e)
 
 // Abandonne la liste en cours d'appends SANS rien écrire de plus : le tampon
 // (dernier maillon et crochet fermant) est libéré tel quel — le destructeur de
-// FdWriteStream ne vide pas —, l'écrivain est joint. Pour un fp que l'appelant
-// a fermé : son descripteur a pu être repris par un autre fichier (DAT-15).
+// FdWriteStream ne vide pas. Pour un fp que l'appelant a fermé : son
+// descripteur a pu être repris par un autre fichier (DAT-15).
 static PyObject*
 encoder_append_jette(PyObject* self, PyObject* Py_UNUSED(unused))
 {
-    EncoderObject* e = (EncoderObject*) self;
-    if (e->ecrivainAppend != nullptr) {
-        delete e->fluxAppend;
-        e->fluxAppend = nullptr;
-        e->ecrivainAppend->termine();   // comme sj_append_ferme, GIL tenu
-        delete e->ecrivainAppend;
-        e->ecrivainAppend = nullptr;
-    }
+    sj_append_abandonne((EncoderObject*) self);
     Py_RETURN_NONE;
 }
 
@@ -11263,7 +11279,7 @@ do_fd_encode(PyObject* value, int fd, size_t chunkSize, bool bloquant,
                 return sj_index_range_fichier(ou, chemins->data(),
                                               chemins->size(),
                                               &ecrivain->expansions());
-            });
+            }, ou.chemin);
         }
         // tout est déposé (writer.Flush) : la taille du document est connue,
         // et c'est le dernier moment où le disque peut encore dire non. Une
@@ -11339,6 +11355,20 @@ wait_writes(PyObject* Py_UNUSED(module), PyObject* Py_UNUSED(unused))
         return PyErr_SetFromErrno(PyExc_OSError);
     }
     Py_RETURN_NONE;
+}
+
+
+// Un index reste-t-il à ranger pour le document de ce chemin réel (DAT-18) ?
+static PyObject*
+index_en_vol(PyObject* Py_UNUSED(module), PyObject* chemin)
+{
+    PyObject* octets = nullptr;
+    if (!PyUnicode_FSConverter(chemin, &octets))
+        return nullptr;
+    const std::string document(PyBytes_AS_STRING(octets),
+                               (size_t) PyBytes_GET_SIZE(octets));
+    Py_DECREF(octets);
+    return PyBool_FromLong(WriterThread::indexEnVol(document));
 }
 
 
@@ -11490,6 +11520,49 @@ encoder_call_corps(PyObject* self, PyObject* args, PyObject* kwargs)
     // protocole serializejson (l'ancien Encoder.__call__ Python) : poussée
     // amortie des paramètres, remise à zéro des attributs volatils
     bool sjProtocol = sj_is_registered(self, sj_encoder_type);
+    // l'équivalent C de _clean, à TOUTE sortie, échec compris : ces attributs
+    // ne servent que pendant l'appel, et l'encodeur gardait en vie le dernier
+    // objet écrit jusqu'au dump suivant (FIL-4b). Un appel IMBRIQUÉ (un
+    // __getstate__ qui se sert du même encodeur) rend les siens à l'appel
+    // englobant, reconnu à son `_root`
+    struct Oublie {
+        PyObject* self;
+        PyObject* root = nullptr;
+        PyObject* memo = nullptr;
+        PyObject* vivants = nullptr;
+        explicit Oublie(PyObject* s) : self(s) {
+            if (self == nullptr)
+                return;
+            root = PyObject_GetAttr(self, root_underscore_name);
+            if (root != nullptr && root != Py_None) {
+                memo = PyObject_GetAttr(self, already_serialized_name);
+                if (memo != nullptr)
+                    vivants = PyObject_GetAttr(self, keep_alive_name);
+            }
+            PyErr_Clear();
+        }
+        Oublie(const Oublie&) = delete;
+        Oublie& operator=(const Oublie&) = delete;
+        ~Oublie() {
+            // exception C++ levée GIL rendu : ne rien toucher, le prochain
+            // appel remettra ces attributs à neuf
+            if (self == nullptr || !PyGILState_Check())
+                return;
+            PyObject* leve = PyErr_GetRaisedException();
+            if (PyObject_GenericSetAttr(self, root_underscore_name,
+                                        root ? root : Py_None) < 0)
+                PyErr_Clear();
+            if (PyObject_GenericSetAttr(self, already_serialized_name,
+                                        memo) < 0)
+                PyErr_Clear();
+            if (PyObject_GenericSetAttr(self, keep_alive_name, vivants) < 0)
+                PyErr_Clear();
+            Py_XDECREF(root);
+            Py_XDECREF(memo);
+            Py_XDECREF(vivants);
+            PyErr_SetRaisedException(leve);
+        }
+    } oublie(sjProtocol ? self : nullptr);
     // la poussée tenait-elle en entrant ? Rien n'a alors changé sur
     // l'instance depuis le dernier appel (son __setattr__ efface
     // `_params_pousses`) — ce qui valide aussi le cache des rappels, plus bas
@@ -11740,15 +11813,6 @@ encoder_call_corps(PyObject* self, PyObject* args, PyObject* kwargs)
     Py_XDECREF(defaultDictFn);
     Py_XDECREF(defaultListFn);
     Py_XDECREF(classPlanFn);
-
-    // l'équivalent C de _clean (sur succès seulement, comme la voie Python)
-    if (sjProtocol && result != nullptr) {
-        if (PyObject_GenericSetAttr(self, already_serialized_name,
-                                    nullptr) < 0)
-            PyErr_Clear();
-        if (PyObject_GenericSetAttr(self, keep_alive_name, nullptr) < 0)
-            PyErr_Clear();
-    }
     return result;
 }
 
@@ -13091,6 +13155,8 @@ static PyMethodDef functions[] = {
     {"wait_writes", (PyCFunction) sj_garde<wait_writes>, METH_NOARGS,
      "Attend que les écritures encore en vol soient posées sur le disque,"
      " et relève l'erreur de celle qui aurait raté après le retour de dump."},
+    {"_index_en_vol", (PyCFunction) sj_garde<index_en_vol>, METH_O,
+     "Vrai tant que l'index du document (chemin réel) reste à ranger."},
     {"_cumsum_axis0", (PyCFunction) sj_garde<sj_cumsum_axis0>, METH_VARARGS,
      "Somme cumulée en place le long de l'axe 0 (tampon, itemsize,"
      " éléments par ligne) — défait la dérivée _diff au chargement."},
@@ -13490,7 +13556,13 @@ module_exec(PyObject* m)
 #define STRINGIFY(x) XSTRINGIFY(x)
 #define XSTRINGIFY(x) #x
 
-    if (PyModule_AddIntConstant(m, "DM_NONE", DM_NONE)
+// Numéro d'interface avec serializejson/__init__.py (_INTERFACE), comparé à
+// l'import (PUB-11) : l'augmenter des DEUX côtés dès qu'un changement du C et
+// du Python ne vont pas l'un sans l'autre.
+#define SJ_INTERFACE 1
+
+    if (PyModule_AddIntConstant(m, "_sj_interface", SJ_INTERFACE)
+        || PyModule_AddIntConstant(m, "DM_NONE", DM_NONE)
         || PyModule_AddIntConstant(m, "DM_ISO8601", DM_ISO8601)
         || PyModule_AddIntConstant(m, "DM_UNIX_TIME", DM_UNIX_TIME)
         || PyModule_AddIntConstant(m, "DM_ONLY_SECONDS", DM_ONLY_SECONDS)

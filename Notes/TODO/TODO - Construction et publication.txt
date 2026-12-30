@@ -16,3 +16,15 @@ urgence avec les items par ordre décroissant d'urgence ».
 [A FAIRE - 29/12/2026] Dump atomique sous Windows [PUB-8]
     W11 29/12 (relecture DAT-11) : renommage pendant que le descripteur est ouvert sans FILE_SHARE_DELETE, et
     MoveFileExA reçoit des octets UTF-8 → MoveFileExW + ouverture partagée. À traiter quand une roue Windows existera.
+
+[FAIT W13 - 30/12/2026] Détecter un module C qui ne correspond pas au Python [PUB-11]
+    Baptiste, 30/12/2026 10:39 (rapporté par Worker 321 SmartFramework, AUD-86) : « ce genre de problème ne doit plus
+    arriver, il aurait du etre détécté par des tests ».
+    Copies serializejson/rapidjson*.so périmées après 3bce493 : SmartPlayer en panne, 723 tests verts (conftest charge
+    rapidjson/*.so).
+    1. À l'import : numéro d'interface interne écrit dans le .cpp et dans __init__.py, comparé ; ImportError qui nomme le
+       fichier chargé et le remède. Couvre la voie relative et la voie « import rapidjson ».
+    2. Test : chaque copie serializejson/rapidjson*.so 312/313/314 présente est identique octet pour octet à celle de
+       rapidjson/ (sauté si absente ou sous SERIALIZEJSON_TESTS_ROUE=1). Attrape aussi un oubli du numéro.
+    3. Test en sous-processus, SANS conftest, hors de la racine : loads avec réhydratation d'un état sans __setstate__.
+    Le test de tools.instance() hors d'un load (setters/properties) est dans FIL-4c.

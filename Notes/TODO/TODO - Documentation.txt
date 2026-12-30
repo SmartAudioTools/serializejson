@@ -15,6 +15,9 @@ urgence avec les items par ordre décroissant d'urgence ».
     liste « ouvert », récits déplacés dans Notes/. Périmés : SjAncre/_adopted, load_application, libcrypto/dlopen,
     façades sodium, « RIEN n'est commité », import SmartFramework, 3.10 « à reconsolider ».
 
-[A FAIRE - 29/12/2026] README périmé [DOC-6]
+[FAIT W13 - 30/12/2026] README périmé [DOC-6]
     W11 29/12 : il annonce Python 3.10 à 3.14 (python_requires >= 3.12, roues cp312-cp314) et dit encore « Never dump
     a dictionary with the __class__ key » (vrai seulement pour dotdict, voir DAT-16).
+    Superviseur 30/12 10:16 : joindre au CHANGELOG « Unreleased » (et au README s'il parle de dump vers un chemin) le
+    dump atomique (755b524, DAT-11) : la cible n'apparaît sous son nom qu'à la fin de l'écriture ; tester son
+    existence, lister ou supprimer le dossier après dump() demande wait_writes() ou le mode "blocking".

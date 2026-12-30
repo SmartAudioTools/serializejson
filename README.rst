@@ -25,11 +25,11 @@ Complex python object hierarchies are serializable, deserializable or updatable 
 The library is built upon a C++ extension derived from
 `python-rapidjson <https://github.com/python-rapidjson/python-rapidjson>`_, with
 `c-blosc2 <https://github.com/Blosc/c-blosc2>`_ bundled for optional lossless compression (lz4, `zstandard <https://github.com/facebook/zstd>`_).
-Binary wheels are provided for Linux x86_64, CPython 3.10 to 3.14.
+Binary wheels are provided for Linux x86_64, CPython 3.12 to 3.14.
 
 Some of the main features:
 
-- supports Python 3.10 or greater (tested on 3.10 to 3.14).
+- supports Python 3.12 or greater (tested on 3.12 to 3.14).
 - serializes arbitrary python objects into a dictionary by adding `__class__` ,and eventually `__init__`, `__new__`, `__state__`, `__items__` keys.
 - calls the same objects methods as pickle. Therefore almost all pickable objects are serializable with serializejson without any modification.
 - for not already pickable object, you will allways be able to serialize it by adding methodes to the object or creating plugins for pickle or serializejson.
@@ -61,9 +61,8 @@ Some of the main features:
 
     **⚠** Do not load serializejson files from untrusted / unauthenticated sources without carefully setting the load authorized_classes parameter.
 
-    **⚠** Never dump a dictionary with the `__class__` key, otherwise serializejson will attempt to reconstruct an object when loading the json.
-    Be careful not to allow a user to manually enter a dictionary key somewhere without checking that it is not `__class__`.
-    Due to current limitation of rapidjson we cannot we cannot at the moment efficiently detect dictionaries with the `__class__` key to raise an error.
+    A `__class__` key in a dictionary, or in a `serializejson.dotdict`, is plain data: it is escaped when dumping and read back as a key, never as an object.
+    Only the dotdicts that `load` makes from objects of unauthorized classes (`unauthorized_classes_as_dict=True, dotdict=True`) are written back as these objects.
 
 
 Benchmarks against pickle
@@ -226,6 +225,12 @@ Examples
     object2 = set([3,4])
     serializejson.dump(object2,"dumped2.json")
     loaded2 = serializejson.load("dumped2.json")
+
+``dump`` to a path returns before the file is written, and the file takes its
+name only once it is complete. ``serializejson.load`` waits for it. Before
+anything else looks at the file or its folder (testing that it exists, listing
+or deleting the folder, another process), call ``serializejson.wait_writes()``,
+or dump with ``disk_write_mode="blocking"``.
 
 **Serialization with classes based API.**
 

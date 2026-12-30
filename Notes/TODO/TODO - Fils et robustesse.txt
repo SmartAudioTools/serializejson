@@ -31,7 +31,7 @@ urgence avec les items par ordre décroissant d'urgence ».
     tests/test_fils_parametres.py : deux fils ROUGE 3/3 sur HEAD (xfail strict) ; imbriqué VERT sur HEAD, cause non
     creusée (le greffon ne relit pas le module après retour : poussée mise en cache quelque part ?) — à creuser d'abord.
 
-[A FAIRE - 30/12/2026] L'encodeur garde son dernier objet écrit dans `_root` après l'appel [FIL-4b]
+[FAIT W13 - 30/12/2026] L'encodeur garde son dernier objet écrit dans `_root` après l'appel [FIL-4b]
     Relevé par W12 (FIL-4) : Encoder().dumps([gros]) puis del gros → le tableau reste vivant (référence dans
     e.__dict__['_root'], attribut volatil) jusqu'au dump suivant ou la mort de l'encodeur. Préexistant (904de4c).
     Vider `_root` à la sortie de l'appel si rien ne le relit ensuite (append ? $ref ?), à vérifier avant.
