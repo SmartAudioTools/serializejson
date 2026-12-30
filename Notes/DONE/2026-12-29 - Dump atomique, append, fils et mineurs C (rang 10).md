@@ -140,7 +140,31 @@ A/A varie de 5 à 20 % (et jusqu'à ×2 d'un tour à l'autre : machine chargée)
 mesurable à ce bruit. Le surcoût attendu est d'un weakref déréférencé par poussée des paramètres.
 PGO ×3 (23 h 10) : 698 passés ×3.
 
-## FIL-4, CRA-10, DOC-4, API-12 — non commencés
+## CRA-10 — mineurs du décodeur et de l'écrivain (30/12, 00 h 30)
+
+Base : rapidjson.cpp de DAT-15 corrigé (6825d6e) ; 51 blocs, chaque correction marquée `[CRA-10]` dans le code.
+Traités : double DECREF de ReplaceInParent (PyList_SetItem relâche déjà) ; échecs mémoire de Key/Int/Double et de
+PyList_Append qui inséraient NULL ou perdaient l'élément en silence (PyErr_NoMemory) ; PyErr_Clear qui avalait
+KeyboardInterrupt/SystemExit (seules les Exception valent « pas d'homologue ») ; tp_new nul (type non instanciable :
+plantage) ; validator qui acceptait « {}\0poubelle » (Parse s'arrête au premier NUL) ; is_infinite_name au lieu de
+is_nan_name dans module_exec ; noms internés testés un à un ; ASSERT_VALID_SIZE sans DECREF ; dumpedClassesSet et
+factory defaultdict qui fuyaient ; sj_type_names_cache borné (il tenait les classes en vie) ; clés de classPlans
+tenues ; str de plus de 4 Gio refusés (SizeType 32 bits) ; blosc_set_nthreads hors int16 refusé (65537 devenait 1) ;
+zigzag_ok remis à faux ; recette « flat » à clé non-str : erreur claire au lieu de SystemError.
+Après relecture (Superviseur) : la sonde « recette flat à clé non-str » cherchait `__setstate__` sur TOUTE recette
+à état dict (str créé, lookup, AttributeError levée puis effacée : ≈ 0,3-0,5 µs par objet, chemin chaud). Ordre
+inversé : la passe de clés d'abord, `__setstate__` (nom interné, PyObject_GetOptionalAttr) seulement si une clé
+non-str est trouvée ; Ctrl-C/SystemExit propagés.
+Relecteur frais : `nom` emprunté au cache des noms de type (borné par CRA-10, donc vidable par un PyDict_Clear
+réentrant pendant classPlanFn ou un write() de flux) est tenu jusqu'à la sortie du bloc (unique_ptr : la macro
+CONTAINER_MEMO_OR_REF peut sortir) ; le texte d'une clé non-str convertie passe par sj_utf8_32 (borné à 4 Gio) aux
+DEUX sites où il part en (SizeType). Témoins nommés en commentaire (document sain, `"__init__": []`).
+NON traité : nbytes = 2^32-1 confondu avec l'échec (2341-2345) — reste au TODO (CRA-10b).
+Tests : `tests/test_mineurs_c.py` (16 cas ; le cas > 4 Gio sous SERIALIZEJSON_TESTS_GROS=1). Sur les .so de DAT-15 :
+tous rouges hors le témoin « document sain » (10 échecs, et un segfault sur les cas de classe non instanciable), verts après. PGO ×3 : 715 passés ×3
+(1 sauté : > 4 Gio). .so ≈ 2,51 Mo.
+
+## FIL-4, DOC-4, API-12 — non commencés
 
 FIL-4, relevé fait pour le plan :
 - `serialize_parameters` est un module rempli par `Encoder._update_serialize_parameters`

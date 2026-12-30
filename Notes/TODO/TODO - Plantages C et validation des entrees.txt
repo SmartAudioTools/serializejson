@@ -15,7 +15,7 @@ Chaque correctif avec son test rouge d'abord.
 [FAIT W10 29/12/2026, tests/fuzz_loads.py sans atheris, 0 trouvaille graine 0] (ouvert le 27/12/2026) Corpus de fuzz minimal sur loads (atheris ou AFL) [CRA-9]
     Après CRA-1 à CRA-8, pour attraper la suite de la même famille.
 
-[A FAIRE - 27/12/2026] Mineurs du décodeur et de l'écrivain relevés à la lecture [CRA-10]
+[FAIT W11 - 30/12/2026 sha au commit suivant] Mineurs du décodeur et de l'écrivain relevés à la lecture [CRA-10]
     ReplaceInParent 4512-4545 double DECREF ; Key PyMem_Malloc sans PyErr_NoMemory ; Int/Double NULL non testé ;
     2661 PyList_Append ignoré ; 2976 tp_new non testé ; 2936 PyErr_Clear avale KeyboardInterrupt ; 2341-2345
     nbytes = 2^32-1 confondu avec l'échec ; validator accepte {}\0poubelle ; module_exec 12313 is_infinite_name au
@@ -23,3 +23,6 @@ Chaque correctif avec son test rouge d'abord.
     fuit (10759-10811) ; fuite de la factory defaultdict 8809 ; sj_type_names_cache non borné 8496 ; classPlans
     sans INCREF ; str > 4 Gio tronqués ; blosc_set_nthreads int16 ; zigzag_ok non remis à faux ; recette « flat »
     SystemError (8743-8745).
+
+[A FAIRE - 30/12/2026] Reste de CRA-10 : nbytes = 2^32-1 confondu avec l'échec (2341-2345 au 27/12) [CRA-10b]
+    Non traité par W11 (30/12) : un tampon de 2^32-1 octets se lit comme le code d'échec.

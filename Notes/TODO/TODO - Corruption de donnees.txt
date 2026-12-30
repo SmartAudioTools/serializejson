@@ -55,7 +55,7 @@ urgence avec les items par ordre décroissant d'urgence ».
     au mémo sous un set). Avant : un $ref vers l'intérieur du set, illisible à la relecture.
     Piste : inscrire au mémo sous un set et lever une erreur claire si un $ref vise cette cible.
 
-[FAIT W11 - 30/12/2026 sha au commit suivant] Encoder.append sans close() : maillons perdus à la destruction de l'encodeur [DAT-15]
+[FAIT W11 - 30/12/2026 6825d6e] Encoder.append sans close() : maillons perdus à la destruction de l'encodeur [DAT-15]
     Relevé par W8 (rang 8, API-4) : `e = Encoder(p); e.append(1); e.append(2); del e` laisse le fichier
     réduit à « [\n\t » (les maillons dorment dans le tampon C, rien ne le vide à la destruction) ; avec
     e.close() le fichier est juste. Piste : vider et fermer dans un finaliseur (weakref.finalize), ou

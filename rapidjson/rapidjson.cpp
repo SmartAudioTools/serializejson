@@ -462,6 +462,21 @@ struct SjOwnedRefs {
 };
 
 
+// [CRA-10] SizeType est un unsigned 32 bits : au-delà, le (SizeType) passé au
+// writer tronquait la chaîne en silence. nullptr + exception, comme un str
+// non encodable : chaque site garde son nettoyage
+static inline const char*
+sj_utf8_32(PyObject* texte, Py_ssize_t* longueur)
+{
+    const char* s = PyUnicode_AsUTF8AndSize(texte, longueur);
+    if (s != nullptr && (uint64_t) *longueur > UINT_MAX) {
+        PyErr_SetString(PyExc_ValueError, "Out of range string size");
+        return nullptr;
+    }
+    return s;
+}
+
+
 // vrai si l'instance est d'un type serializejson enregistré (ou dérivé)
 static inline bool
 sj_is_registered(PyObject* self, PyObject* registered)
@@ -930,8 +945,10 @@ struct PathTracker {
         for (DictShape& s : shapes)
             s.clear_refs();
         memo.decref_keys();
-        for (auto& entry : classPlans)
+        for (auto& entry : classPlans) {
             Py_DECREF(entry.second);
+            Py_DECREF(entry.first);
+        }
         Py_XDECREF(cleJsonFn);
         Py_XDECREF(cleJsonCache);
         Py_XDECREF(defaultOneLineFn);
@@ -2829,8 +2846,11 @@ struct PyHandler {
                 && !VerseAttente(env))            // `current` est const
                 return false;
         } else {
-            PyList_Append(current.object, value);
+            // [CRA-10] un échec (mémoire) perdait l'élément en silence
+            int rc = PyList_Append(current.object, value);
             Py_DECREF(value);
+            if (rc == -1)
+                return false;
         }
         return true;
     }
@@ -3092,7 +3112,9 @@ struct PyHandler {
         _PyObject_LookupAttr(obj, nom, &setter);
 #endif
         Py_DECREF(nom);
-        PyErr_Clear();
+        // [CRA-10] Ctrl-C / SystemExit restent posés
+        if (PyErr_ExceptionMatches(PyExc_Exception))
+            PyErr_Clear();
         bool ok = setter != nullptr && PyCallable_Check(setter);
         Py_XDECREF(setter);
         return ok;
@@ -3143,7 +3165,14 @@ struct PyHandler {
                     Py_SETREF(suivant, SjAccesseur(courant, cle)
                               ? PyObject_CallNoArgs(suivant) : nullptr);
             }
-            PyErr_Clear();
+            // [CRA-10] seules les Exception valent « pas d'homologue » :
+            // KeyboardInterrupt / SystemExit remontent à l'appelant
+            if (PyErr_Occurred()) {
+                if (PyErr_ExceptionMatches(PyExc_Exception))
+                    PyErr_Clear();
+                else
+                    Py_CLEAR(suivant);
+            }
             Py_DECREF(courant);
             courant = suivant;
         }
@@ -3183,6 +3212,13 @@ struct PyHandler {
         }
         if (pos == nullptr)
             return nullptr;
+        // [CRA-10] type non instanciable : tp_new nul, on sautait à 0
+        if ((slot == 1 || args == nullptr) && cls->tp_new == nullptr) {
+            PyErr_Format(PyExc_TypeError, "cannot create '%.100s' instances",
+                         cls->tp_name);
+            Py_DECREF(pos);
+            return nullptr;
+        }
         PyObject* inst = (slot == 1 || args == nullptr)
             ? cls->tp_new(cls, pos, kw)
             : PyObject_Call((PyObject*) cls, pos, kw);
@@ -3245,6 +3281,10 @@ struct PyHandler {
                 PyObject* depart = ancetre != nullptr ? ancetre : liveRoot;
                 if (depart != nullptr) {
                     inst = SjVivant(depart, cles);
+                    if (inst == nullptr && PyErr_Occurred()) {
+                        Py_DECREF(cles);   // [CRA-10] interruption
+                        return nullptr;
+                    }
                     if (inst != nullptr && Py_TYPE(inst) != cls)
                         Py_CLEAR(inst);
                     else if (inst != nullptr && !SjSansArgs(args)) {
@@ -3488,8 +3528,10 @@ struct PyHandler {
 
         if (copy) {
             char* copied_str = (char*) PyMem_Malloc(length+1);
-            if (copied_str == nullptr)
+            if (copied_str == nullptr) {
+                PyErr_NoMemory();   // [CRA-10] sinon SystemError
                 return false;
+            }
             memcpy(copied_str, str, length+1);
             str = copied_str;
             assert(!current.key);
@@ -4514,6 +4556,12 @@ struct PyHandler {
                         inst = PyObject_Call((PyObject*) cls, ctor_args,
                                              nullptr);
                         Py_DECREF(ctor_args);
+                    } else if (cls->tp_new == nullptr) {
+                        // [CRA-10] type non instanciable
+                        PyErr_Format(PyExc_TypeError,
+                                     "cannot create '%.100s' instances",
+                                     cls->tp_name);
+                        inst = nullptr;
                     } else {
                         inst = cls->tp_new(cls, empty_args_tuple, nullptr);
                     }
@@ -4763,10 +4811,9 @@ struct PyHandler {
                     // NB: PyList_SetItem() steals a reference on the replacement, so it
                     // must not be DECREFed when the operation succeeds
 
-                    if (rc == -1) {
-                        Py_DECREF(pair);
+                    // [CRA-10] pair est déjà relâché par PyList_SetItem
+                    if (rc == -1)
                         return false;
-                    }
                 } else {
                     if (PyDict_CheckExact(current.object))
                         // If it's a standard dictionary, this is +20% faster
@@ -4790,10 +4837,9 @@ struct PyHandler {
                 // NB: PyList_SetItem() steals a reference on the replacement, so it must
                 // not be DECREFed when the operation succeeds
 
-                if (rc == -1) {
-                    Py_DECREF(replacement);
+                // [CRA-10] replacement est déjà relâché par PyList_SetItem
+                if (rc == -1)
                     return false;
-                }
             }
         } else {
             Py_SETREF(root, replacement);
@@ -4946,26 +4992,36 @@ struct PyHandler {
 
     bool Int(int i) {
         PyObject* value = PyLong_FromLong(i);
+        if (value == nullptr)   // [CRA-10] mémoire : ne pas insérer NULL
+            return false;
         return Handle(value);
     }
 
     bool Uint(unsigned i) {
         PyObject* value = PyLong_FromUnsignedLong(i);
+        if (value == nullptr)   // [CRA-10] mémoire : ne pas insérer NULL
+            return false;
         return Handle(value);
     }
 
     bool Int64(int64_t i) {
         PyObject* value = PyLong_FromLongLong(i);
+        if (value == nullptr)   // [CRA-10] mémoire : ne pas insérer NULL
+            return false;
         return Handle(value);
     }
 
     bool Uint64(uint64_t i) {
         PyObject* value = PyLong_FromUnsignedLongLong(i);
+        if (value == nullptr)   // [CRA-10] mémoire : ne pas insérer NULL
+            return false;
         return Handle(value);
     }
 
     bool Double(double d) {
         PyObject* value = PyFloat_FromDouble(d);
+        if (value == nullptr)   // [CRA-10] mémoire : ne pas insérer NULL
+            return false;
         return Handle(value);
     }
 
@@ -7101,17 +7157,11 @@ dumps_internal(
         Py_DECREF(replacement);                                         \
     }
 
-#define ASSERT_VALID_SIZE(l) do {                                       \
-    if (l < 0 || l > UINT_MAX) {                                        \
-        PyErr_SetString(PyExc_ValueError, "Out of range string size");  \
-        return false;                                                   \
-    } } while(0)
-
     // str unicode (exact) — testé en PREMIER : c'est le type le plus fréquent
     // et il était aiguillé après une douzaine d'autres branches
     if (PyUnicode_CheckExact(object)) {
         Py_ssize_t l;
-        const char* s = PyUnicode_AsUTF8AndSize(object, &l);
+        const char* s = sj_utf8_32(object, &l);
         if (s == nullptr)
             return false;   // [CRA-3] str non encodable
         if (!PyUnicode_IS_ASCII(object))
@@ -7300,7 +7350,7 @@ dumps_internal(
 	// str unicode ---------------------------------------------------------------
 	else if (PyUnicode_Check(object)) {
         Py_ssize_t l;
-        const char* s = PyUnicode_AsUTF8AndSize(object, &l);
+        const char* s = sj_utf8_32(object, &l);
         if (s == nullptr)
             return false;   // [CRA-3] str non encodable
         if (!PyUnicode_IS_ASCII(object))
@@ -7517,7 +7567,7 @@ dumps_internal(
                     // l appel récursif complet (garde, chemin, aiguillage)
                     Py_ssize_t inline_length;
                     const char* inline_str =
-                        PyUnicode_AsUTF8AndSize(item, &inline_length);
+                        sj_utf8_32(item, &inline_length);
                     if (inline_str == nullptr) {
                         if (pushed_compact)
                             writer->PopCompact();
@@ -7645,7 +7695,7 @@ dumps_internal(
             if (PyUnicode_CheckExact(item)) {
                 Py_ssize_t inline_length;
                 const char* inline_str =
-                    PyUnicode_AsUTF8AndSize(item, &inline_length);
+                    sj_utf8_32(item, &inline_length);
                 if (inline_str == nullptr) {
                     if (tuple_compact)
                         writer->PopCompact();
@@ -8033,7 +8083,7 @@ dumps_internal(
                             continue;
                         if (PyUnicode_CheckExact(shape_item)) {
                             Py_ssize_t inline_length;
-                            const char* inline_str = PyUnicode_AsUTF8AndSize(
+                            const char* inline_str = sj_utf8_32(
                                 shape_item, &inline_length);
                             if (inline_str == nullptr)
                                 return false;
@@ -8127,19 +8177,18 @@ dumps_internal(
                 }
                 if (coercedKey || PyUnicode_Check(key)) {
                     Py_ssize_t l;
-                    const char* key_str = PyUnicode_AsUTF8AndSize(key, &l);
+                    const char* key_str = sj_utf8_32(key, &l);
                     if (key_str == nullptr) {
                         Py_XDECREF(coercedKey);
                         return false;
                     }
-                    ASSERT_VALID_SIZE(l);
                     if (!PyUnicode_IS_ASCII(key))
                         writer->MarkMaybeNonAscii();
                     writer->Key(key_str, (SizeType) l);
                     if (PyUnicode_CheckExact(item)) {
                         Py_ssize_t inline_length;
                         const char* inline_str =
-                            PyUnicode_AsUTF8AndSize(item, &inline_length);
+                            sj_utf8_32(item, &inline_length);
                         if (inline_str == nullptr) {
                             Py_XDECREF(coercedKey);
                             return false;
@@ -8221,12 +8270,11 @@ dumps_internal(
                 }
                 if (coercedKey || PyUnicode_Check(key)) {
                     Py_ssize_t l;
-                    const char* key_str = PyUnicode_AsUTF8AndSize(key, &l);
+                    const char* key_str = sj_utf8_32(key, &l);
                     if (key_str == nullptr) {
                         Py_XDECREF(coercedKey);
                         return false;
                     }
-                    ASSERT_VALID_SIZE(l);
                     if (!PyUnicode_IS_ASCII(key))
                         writer->MarkMaybeNonAscii();
                     items.push_back(DictItem(key_str, l, item));
@@ -8257,7 +8305,7 @@ dumps_internal(
                 if (PyUnicode_CheckExact(items[i].item)) {
                     Py_ssize_t inline_length;
                     const char* inline_str =
-                        PyUnicode_AsUTF8AndSize(items[i].item, &inline_length);
+                        sj_utf8_32(items[i].item, &inline_length);
                     if (inline_str == nullptr)
                         return false;
                     if (!PyUnicode_IS_ASCII(items[i].item))
@@ -8448,7 +8496,7 @@ dumps_internal(
                 entree.non_ascii = false;
                 if (PyUnicode_CheckExact(dkey)) {
                     Py_ssize_t kl;
-                    const char* ks = PyUnicode_AsUTF8AndSize(dkey, &kl);
+                    const char* ks = sj_utf8_32(dkey, &kl);
                     if (ks == nullptr)
                         return false;
                     entree.non_ascii = !PyUnicode_IS_ASCII(dkey);
@@ -8500,7 +8548,8 @@ dumps_internal(
                     if (txt == nullptr)
                         return false;
                     Py_ssize_t tl;
-                    const char* ts = PyUnicode_AsUTF8AndSize(txt, &tl);
+                    // [CRA-10] borné à 4 Gio : la clé part en (SizeType)
+                    const char* ts = sj_utf8_32(txt, &tl);
                     if (ts == nullptr) {
                         Py_DECREF(txt);
                         return false;
@@ -8587,7 +8636,8 @@ dumps_internal(
                             PyErr_Clear();
                     }
                     Py_ssize_t tl;
-                    const char* ts = PyUnicode_AsUTF8AndSize(txt, &tl);
+                    // [CRA-10] borné à 4 Gio : la clé part en (SizeType)
+                    const char* ts = sj_utf8_32(txt, &tl);
                     if (ts == nullptr) {
                         Py_DECREF(txt);
                         return false;
@@ -8611,7 +8661,7 @@ dumps_internal(
                     if (PyUnicode_CheckExact(entree.value)) {
                         Py_ssize_t vl;
                         const char* vs =
-                            PyUnicode_AsUTF8AndSize(entree.value, &vl);
+                            sj_utf8_32(entree.value, &vl);
                         if (vs == nullptr)
                             return false;
                         if (!PyUnicode_IS_ASCII(entree.value))
@@ -8646,6 +8696,13 @@ dumps_internal(
             && !pathTracker->strictPickle) {
             PyObject* nom = PyDict_GetItem(sj_type_names_cache, object);
             if (nom != nullptr) {
+                // [CRA-10] nom emprunté au cache, BORNÉ depuis : un
+                // PyDict_Clear réentrant (classPlanFn, write() d'un flux qui
+                // sérialise) le libérerait avant writer->String. Tenu
+                // jusqu'à la sortie du bloc, quelle qu'elle soit
+                Py_INCREF(nom);
+                std::unique_ptr<PyObject, void (*)(PyObject*)> nom_tenu(
+                    nom, [](PyObject* o) { Py_DECREF(o); });
                 // aligné sur class_plan : le plan de `type` doit être la
                 // recette marquée (un plugin utilisateur le change)
                 PyObject* type_plan;
@@ -8667,7 +8724,8 @@ dumps_internal(
                         type_plan = Py_None;
                         Py_INCREF(Py_None);
                     }
-                    pathTracker->classPlans.emplace(&PyType_Type, type_plan);
+                    if (pathTracker->classPlans.emplace(&PyType_Type, type_plan).second)
+                        Py_INCREF((PyObject*) &PyType_Type);   // [CRA-10] clé tenue
                 }
                 if (type_plan != Py_None
                     && PyTuple_GET_SIZE(type_plan) == 4
@@ -8725,7 +8783,8 @@ dumps_internal(
                     set_plan = Py_None;
                     Py_INCREF(Py_None);
                 }
-                pathTracker->classPlans.emplace(set_type, set_plan);
+                if (pathTracker->classPlans.emplace(set_type, set_plan).second)
+                    Py_INCREF(set_type);   // [CRA-10] clé tenue
             }
             if (set_plan != Py_None && PyTuple_GET_SIZE(set_plan) == 4
                 && PyTuple_GET_ITEM(set_plan, 0) == Py_None
@@ -8784,7 +8843,7 @@ dumps_internal(
                     if (PyUnicode_CheckExact(item)) {
                         Py_ssize_t inline_length;
                         const char* inline_str =
-                            PyUnicode_AsUTF8AndSize(item, &inline_length);
+                            sj_utf8_32(item, &inline_length);
                         if (inline_str == nullptr) {
                             set_ok = false;
                             break;
@@ -8839,7 +8898,8 @@ dumps_internal(
                     plan = Py_None;
                     Py_INCREF(Py_None);
                 }
-                pathTracker->classPlans.emplace(object_type, plan);
+                if (pathTracker->classPlans.emplace(object_type, plan).second)
+                    Py_INCREF(object_type);   // [CRA-10] clé tenue
             }
             if (plan != Py_None
                 && PyTuple_GET_ITEM(plan, 0) == Py_None) {
@@ -8975,7 +9035,7 @@ dumps_internal(
                                        && PyDict_Next(state_obj, &gs_pos,
                                                       &gs_key, &gs_val)) {
                                     Py_ssize_t gk_len;
-                                    const char* gk = PyUnicode_AsUTF8AndSize(
+                                    const char* gk = sj_utf8_32(
                                         gs_key, &gk_len);
                                     if (gk == nullptr) {
                                         wrote_ok = false;
@@ -9020,6 +9080,12 @@ dumps_internal(
                         && PyUnicode_CheckExact(PyTuple_GET_ITEM(targs, 0))) {
                         if (sj_type_names_cache == nullptr)
                             sj_type_names_cache = PyDict_New();
+                        // [CRA-10] borné : il tient les classes en vie
+                        // (classes créées à la volée) ; vidé, il se
+                        // reremplit par la voie recette
+                        if (sj_type_names_cache != nullptr
+                            && PyDict_GET_SIZE(sj_type_names_cache) >= 1024)
+                            PyDict_Clear(sj_type_names_cache);
                         if (sj_type_names_cache != nullptr
                             && PyDict_SetItem(sj_type_names_cache, object,
                                               PyTuple_GET_ITEM(targs, 0)) < 0)
@@ -9046,6 +9112,43 @@ dumps_internal(
                 // dict EXACTS (les mêmes tests de type que
                 // _dict_from_instance, qui compare par type exact)
                 bool shape_ok = tup_size >= 2 && tup_size <= 6;
+                // [CRA-10] état dict à clé non-str sans __setstate__ : la
+                // boucle « à plat » sortait sans exception (SystemError).
+                // Voie python, comme la variante __getstate__
+                // Coût nominal : la passe de clés seule ; __setstate__ n'est
+                // cherché qu'une clé non-str trouvée (chemin chaud intact)
+                if (shape_ok && PyDict_CheckExact(state_obj)
+                    && !sj_state_key_reserved(state_obj)) {
+                    Py_ssize_t sonde_pos = 0;
+                    PyObject* sonde_cle;
+                    bool cle_non_str = false;
+                    while (!cle_non_str && PyDict_Next(state_obj, &sonde_pos,
+                                                       &sonde_cle, nullptr))
+                        if (!PyUnicode_Check(sonde_cle))
+                            cle_non_str = true;
+                    if (cle_non_str) {
+                        PyObject* setstate = nullptr;
+#if PY_VERSION_HEX >= 0x030D0000
+                        int trouve = PyObject_GetOptionalAttr(
+                            object, setstate_name, &setstate);
+#else
+                        int trouve = _PyObject_LookupAttr(
+                            object, setstate_name, &setstate);
+#endif
+                        Py_XDECREF(setstate);
+                        if (trouve < 0) {
+                            // Ctrl-C / SystemExit restent posés
+                            if (!PyErr_ExceptionMatches(PyExc_Exception)) {
+                                Py_DECREF(tup);
+                                return false;
+                            }
+                            PyErr_Clear();
+                            trouve = 0;
+                        }
+                        if (trouve == 0)
+                            shape_ok = false;
+                    }
+                }
                 if (shape_ok && !PyUnicode_Check(class_str_obj)) {
                     if (class_str_obj == (PyObject*) Py_TYPE(object)
                         && PyTuple_GET_SIZE(plan) >= 4
@@ -9275,7 +9378,7 @@ dumps_internal(
                                         break;              // sans setstate :
                                     }                       // erreur en aval
                                     Py_ssize_t sk_len;
-                                    const char* sk = PyUnicode_AsUTF8AndSize(
+                                    const char* sk = sj_utf8_32(
                                         state_key, &sk_len);
                                     if (sk == nullptr) {
                                         wrote_ok = false;
@@ -9337,6 +9440,11 @@ dumps_internal(
                         eligible = false;
                     }
                 }
+                // [CRA-10] CONTAINER_MEMO_OR_REF sort de la fonction : la
+                // factory fuyait à chaque $ref
+                SjOwnedRefs factory_tenue;
+                if (factory != nullptr)
+                    factory_tenue.refs.push_back(factory);
                 if (eligible) {
                     CONTAINER_MEMO_OR_REF()
 
@@ -9347,7 +9455,6 @@ dumps_internal(
                     const char* name_str =
                         PyUnicode_AsUTF8AndSize(class_name, &name_length);
                     if (name_str == nullptr) {
-                        Py_XDECREF(factory);
                         return false;
                     }
                     writer->StartObject();
@@ -9362,7 +9469,6 @@ dumps_internal(
                     if (genre == 3) {
                         PyObject* copie = PyDict_Copy(object);
                         if (copie == nullptr) {
-                            Py_XDECREF(factory);
                             return false;
                         }
                         if (pathTracker) {
@@ -9385,7 +9491,6 @@ dumps_internal(
                         writer->StartArray();
                         writer->EndArray();
                     }
-                    Py_XDECREF(factory);
                     if (!ok)
                         return false;
 
@@ -9418,7 +9523,6 @@ dumps_internal(
                     writer->EndObject();
                     return PyErr_Occurred() ? false : true;
                 }
-                Py_XDECREF(factory);
                 // objet particulier (deque à maxlen) : chemin Python
             } else if (plan != Py_None) {
                 PyObject* class_name = PyTuple_GET_ITEM(plan, 0);
@@ -9474,7 +9578,7 @@ dumps_internal(
                             }
                             Py_ssize_t key_length;
                             const char* key_str =
-                                PyUnicode_AsUTF8AndSize(key, &key_length);
+                                sj_utf8_32(key, &key_length);
                             if (key_str == nullptr) {
                                 Py_DECREF(object_dict);
                                 return false;
@@ -9532,7 +9636,7 @@ dumps_internal(
                             PyObject* slot_name =
                                 PyTuple_GET_ITEM(slotsNames, si);
                             Py_ssize_t key_length;
-                            const char* key_str = PyUnicode_AsUTF8AndSize(
+                            const char* key_str = sj_utf8_32(
                                 slot_name, &key_length);
                             if (key_str == nullptr)
                                 return false;
@@ -9623,7 +9727,7 @@ dumps_internal(
                                 continue;
                             if (PyUnicode_CheckExact(attr.value)) {
                                 Py_ssize_t inline_length;
-                                const char* inline_str = PyUnicode_AsUTF8AndSize(
+                                const char* inline_str = sj_utf8_32(
                                     attr.value, &inline_length);
                                 if (inline_str == nullptr) {
                                     Py_XDECREF(object_dict);
@@ -9699,7 +9803,6 @@ dumps_internal(
 #undef PATH_PUSH_INDEX
 #undef PATH_PUSH_KEY
 #undef PATH_POP
-#undef ASSERT_VALID_SIZE
 }
 
 
@@ -11438,6 +11541,7 @@ encoder_call_corps(PyObject* self, PyObject* args, PyObject* kwargs)
             Py_XDECREF(defaultDictFn);
             Py_XDECREF(defaultListFn);
             Py_XDECREF(classPlanFn);
+            Py_XDECREF(dumpedClassesSet);   // [CRA-10]
             return nullptr;
         }
 
@@ -11460,6 +11564,7 @@ encoder_call_corps(PyObject* self, PyObject* args, PyObject* kwargs)
             Py_XDECREF(defaultDictFn);
             Py_XDECREF(defaultListFn);
             Py_XDECREF(classPlanFn);
+            Py_XDECREF(dumpedClassesSet);   // [CRA-10]
             return nullptr;
         }
 
@@ -11474,6 +11579,7 @@ encoder_call_corps(PyObject* self, PyObject* args, PyObject* kwargs)
                 Py_XDECREF(defaultDictFn);
                 Py_XDECREF(defaultListFn);
                 Py_XDECREF(classPlanFn);
+                Py_XDECREF(dumpedClassesSet);   // [CRA-10]
                 return nullptr;
             }
         }
@@ -11745,13 +11851,13 @@ static PyObject* validator_call(PyObject* self, PyObject* args, PyObject* kwargs
         return nullptr;
 
     const char* jsonStr;
+    Py_ssize_t jsonLen;
 
     if (PyBytes_Check(jsonObject)) {
-        jsonStr = PyBytes_AsString(jsonObject);
-        if (jsonStr == nullptr)
-            return nullptr;
+        jsonStr = PyBytes_AS_STRING(jsonObject);
+        jsonLen = PyBytes_GET_SIZE(jsonObject);
     } else if (PyUnicode_Check(jsonObject)) {
-        jsonStr = PyUnicode_AsUTF8(jsonObject);
+        jsonStr = PyUnicode_AsUTF8AndSize(jsonObject, &jsonLen);
         if (jsonStr == nullptr)
             return nullptr;
     } else {
@@ -11763,7 +11869,9 @@ static PyObject* validator_call(PyObject* self, PyObject* args, PyObject* kwargs
     bool error;
 
     Py_BEGIN_ALLOW_THREADS
-    error = d.Parse(jsonStr).HasParseError();
+    // [CRA-10] Parse s'arrête au premier NUL : « {}\0poubelle » passait
+    error = strlen(jsonStr) != (size_t) jsonLen
+            || d.Parse(jsonStr).HasParseError();
     Py_END_ALLOW_THREADS
 
     if (error) {
@@ -11818,13 +11926,13 @@ static PyObject* validator_new(PyTypeObject* type, PyObject* args, PyObject* kwa
         return nullptr;
 
     const char* jsonStr;
+    Py_ssize_t jsonLen;
 
     if (PyBytes_Check(jsonObject)) {
-        jsonStr = PyBytes_AsString(jsonObject);
-        if (jsonStr == nullptr)
-            return nullptr;
+        jsonStr = PyBytes_AS_STRING(jsonObject);
+        jsonLen = PyBytes_GET_SIZE(jsonObject);
     } else if (PyUnicode_Check(jsonObject)) {
-        jsonStr = PyUnicode_AsUTF8(jsonObject);
+        jsonStr = PyUnicode_AsUTF8AndSize(jsonObject, &jsonLen);
         if (jsonStr == nullptr)
             return nullptr;
     } else {
@@ -11836,7 +11944,9 @@ static PyObject* validator_new(PyTypeObject* type, PyObject* args, PyObject* kwa
     bool error;
 
     Py_BEGIN_ALLOW_THREADS
-    error = d.Parse(jsonStr).HasParseError();
+    // [CRA-10] Parse s'arrête au premier NUL : « {}\0poubelle » passait
+    error = strlen(jsonStr) != (size_t) jsonLen
+            || d.Parse(jsonStr).HasParseError();
     Py_END_ALLOW_THREADS
 
     if (error) {
@@ -11922,6 +12032,7 @@ load_blosc_library(PyObject* Py_UNUSED(self), PyObject* arg)
     // chargée (fork ou roue) — nécessaire à la compression ET à la
     // décompression des trames qui l'utilisent
     serializejson_blosc2_delta_ok = false;
+    serializejson_blosc2_zigzag_ok = false;   // [CRA-10] aussi au rechargement
     if (serializejson_blosc2_ctx_ok) {
         sj_blosc2_register_filter_t register_filter =
             (sj_blosc2_register_filter_t) dlsym(handle,
@@ -11939,7 +12050,6 @@ load_blosc_library(PyObject* Py_UNUSED(self), PyObject* arg)
             static blosc2_filter sj_zigzag_filter = {
                 SJ_BLOSC2_FILTER_ZIGZAG, sj_zigzag_name, 1,
                 sj_zigzag_filter_forward, sj_zigzag_filter_backward};
-            serializejson_blosc2_zigzag_ok = false;
             if (register_filter(&sj_zigzag_filter) == 0)
                 serializejson_blosc2_zigzag_ok = true;
         }
@@ -12123,6 +12233,11 @@ blosc_set_nthreads_fn(PyObject* Py_UNUSED(self), PyObject* arg)
     long nthreads = PyLong_AsLong(arg);
     if (nthreads == -1 && PyErr_Occurred())
         return nullptr;
+    // [CRA-10] blosc2 prend un int16 : 65537 devenait 1 sans rien dire
+    if (nthreads > INT16_MAX || nthreads < INT16_MIN) {
+        PyErr_SetString(PyExc_ValueError, "nthreads out of range");
+        return nullptr;
+    }
     // retenu pour les compressions par contexte (le filtre delta) : le
     // réglage global blosc1 ne s'applique pas aux contextes
     serializejson_blosc2_nthreads_global =
@@ -13037,7 +13152,7 @@ module_exec(PyObject* m)
         return -1;
 
     is_nan_name = PyUnicode_InternFromString("is_nan");
-    if (is_infinite_name == nullptr)
+    if (is_nan_name == nullptr)
         return -1;
 
     minus_inf_string_value = PyUnicode_InternFromString("-Infinity");
@@ -13133,9 +13248,44 @@ module_exec(PyObject* m)
     if (properties_name == nullptr)
         return -1;
 
+    // [CRA-10] noms internés non testés un à un
+    if (fast_plain_end_object_name == nullptr
+        || owner_name == nullptr
+        || decoder_owner_name == nullptr
+        || update_parameters_name == nullptr
+        || push_decode_parameters_name == nullptr
+        || call_update_name == nullptr
+        || resolve_duplicates_name == nullptr
+        || dumped_classes_name == nullptr
+        || bytes_natif_seuil_name == nullptr
+        || cle_json_name == nullptr
+        || default_one_line_name == nullptr
+        || bytes_class_name_str == nullptr
+        || bytearray_class_name_str == nullptr
+        || collections_prefix_str == nullptr
+        || decode_cle_name == nullptr
+        || construct_name == nullptr
+        || live_root_name == nullptr
+        || reconcile_name == nullptr
+        || updatables_name == nullptr
+        || already_serialized_name == nullptr
+        || keep_alive_name == nullptr
+        || root_underscore_name == nullptr
+        || chunk_size_name == nullptr
+        || converted_numpy_name == nullptr
+        || not_authorized_name == nullptr
+        || updating_name == nullptr
+        || startswith_curly_name == nullptr
+        || duplicates_name == nullptr
+        || dotdict_name == nullptr
+        || class_from_attributes_name == nullptr
+        || strict_pickle_name == nullptr
+        || setters_name == nullptr)
+        return -1;
+
     class_key_name = PyUnicode_InternFromString("__class__");
     ref_key_name = PyUnicode_InternFromString("$ref");
-    if (class_key_name == nullptr)
+    if (class_key_name == nullptr || ref_key_name == nullptr)
         return -1;
 
     init_key_name = PyUnicode_InternFromString("__init__");
