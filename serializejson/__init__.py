@@ -81,7 +81,7 @@ except ImportError:
 # Numéro d'interface entre ce paquet et son module compilé (PUB-11) : le même
 # dans rapidjson.cpp (SJ_INTERFACE). L'augmenter des DEUX côtés dès qu'un
 # changement du C et du Python ne vont pas l'un sans l'autre.
-_INTERFACE = 1
+_INTERFACE = 2
 if getattr(rapidjson, "_sj_interface", None) != _INTERFACE:
     raise ImportError(
         "serializejson: the compiled module %s does not match this version of "
@@ -138,6 +138,7 @@ from .tools import (
     class_str_from_class,
     class_from_class_str,
     from_name,
+    RenvoiAmbigu,
     _get_getters,
     _get_setters,
     _get_properties,
@@ -3383,17 +3384,20 @@ class Decoder(rapidjson.Decoder):
             # pas ici : leur marqueur est laissé intact jusqu'à la post-passe,
             # qui seule sait aller les chercher dans le fichier
             if self.root and not inst["$ref"].startswith(indexation.HORS):
-                # try:
-                inst_potential = from_name(
-                    inst["$ref"], accept_dict_as_object=True, root=self.root,
-                    materialize=self._materialize,
-                )  # essaye de remplacer tout de suite si possible
-                if inst is inst_potential:
-                    raise Exception('{"$ref": "%s"} pointing to himself' % inst["$ref"])
-                if type(inst_potential) is dict and "__class__" in inst_potential:
-                    # objet pas encore recréé : créé par anticipation
-                    return self._materialize(inst_potential)
-                return inst_potential
+                try:
+                    inst_potential = from_name(
+                        inst["$ref"], accept_dict_as_object=True,
+                        root=self.root, materialize=self._materialize,
+                    )  # essaye de remplacer tout de suite si possible
+                except RenvoiAmbigu:
+                    pass   # suivi à la fin du document
+                else:
+                    if inst is inst_potential:
+                        raise Exception('{"$ref": "%s"} pointing to himself' % inst["$ref"])
+                    if type(inst_potential) is dict and "__class__" in inst_potential:
+                        # objet pas encore recréé : créé par anticipation
+                        return self._materialize(inst_potential)
+                    return inst_potential
             inst["$ref"] = RefEnAttente(inst["$ref"])
             self.duplicates_to_replace.append(inst)
             # jamais en dotdict : une copie ne serait pas remplacée
@@ -3876,7 +3880,8 @@ class Decoder(rapidjson.Decoder):
         precedents = rapidjson._params_pose(self._params_decodage())
         try:
             loaded = rapidjson.Decoder._decode(
-                self, self.file_iter, chunk_size=self.chunk_size
+                self, self.file_iter, chunk_size=self.chunk_size,
+                ref_rang=self._ref_rang
             )
         except rapidjson.JSONDecodeError as error:
             self.file_iter.close()
@@ -3886,22 +3891,32 @@ class Decoder(rapidjson.Decoder):
                 raise
         finally:
             rapidjson._params_pose(precedents)
+        rang = self._ref_rang
+        if rang >= 0:
+            # avant toute erreur de résolution : l'itération peut continuer
+            self._ref_rang += 1
         if self.duplicates_to_replace:
             # le maillon a été écrit à sa PLACE dans le document : ses chemins
             # « $ref » partent de la racine du fichier (« root[3]['x'] »), et
             # c'est bien ce qu'il faut pour le relire en entier. Rendu seul, il
             # est sa propre racine : les ramener sur lui, comme le fait
             # `rebase_refs` pour une tranche chargée par l'index
-            prefixe = "root[%d]" % self._ref_rang
+            prefixe = "root[%d]" % rang
             for marqueur in self.duplicates_to_replace:
                 interne = indexation._sous_chemin(marqueur["$ref"], prefixe)
                 if interne is not None:
                     ref = RefEnAttente("root" + interne)
                     ref.attente = marqueur["$ref"].attente
                     marqueur["$ref"] = ref
+                elif rang >= 0 and re.match(r"root(\[\d|$)",
+                                            marqueur["$ref"]):
+                    raise ValueError(
+                        '{"$ref": "%s"} in element %d points to another'
+                        " element of the list: iteration only has one element"
+                        " at a time, load the whole list, or this element"
+                        ' with load(file, path="%s")'
+                        % (marqueur["$ref"], rang, prefixe))
             loaded = self._resolve_duplicates(loaded)
-        if self._ref_rang >= 0:
-            self._ref_rang += 1
         return loaded
 
 

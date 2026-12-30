@@ -697,7 +697,8 @@ static PyObject* do_decode(PyObject* decoder,
                            PyObject* jsonStream, size_t chunkSize,
                            PyObject* objectHook,
                            unsigned numberMode, unsigned datetimeMode,
-                           unsigned uuidMode, unsigned parseMode);
+                           unsigned uuidMode, unsigned parseMode,
+                           Py_ssize_t refRang = -1);
 extern PyTypeObject Decoder_Type;
 static void decoder_dealloc(PyObject* self);
 static PyObject* decoder_call(PyObject* self, PyObject* args, PyObject* kwargs);
@@ -1717,9 +1718,15 @@ sj_decode_cle_ref(const char* u8, Py_ssize_t lg)
 // ['clé'] — même sémantique que from_name(accept_dict_as_object=True).
 // Rend une référence FORTE, ou nullptr SANS erreur posée (chemin hors
 // grammaire, navigation en échec) : l'appelant retombe sur la voie python,
-// qui porte les messages d'erreur et les cas exotiques
+// qui porte les messages d'erreur et les cas exotiques.
+// `en_lecture` : le document se lit encore, un dict qui porte "__class__"
+// peut être une ENVELOPPE pas encore convertie. Ses clés sont alors les
+// graphies ÉCRITES ("2" pour l'entier 2, "'2'" pour la chaîne) : seul le
+// texte du chemin les désigne, la clé décodée tomberait sur une autre. Si
+// les deux existent, le renvoi attend la fin du document [DAT-22]
 static PyObject*
-sj_resolve_ref_path(const char* path, Py_ssize_t length, PyObject* root)
+sj_resolve_ref_path(const char* path, Py_ssize_t length, PyObject* root,
+                    bool en_lecture)
 {
     const char* p = path;
     const char* end = path + length;
@@ -1730,6 +1737,8 @@ sj_resolve_ref_path(const char* path, Py_ssize_t length, PyObject* root)
     Py_INCREF(current);
     while (p < end) {
         PyObject* next = nullptr;
+        const bool enveloppe = en_lecture && PyDict_CheckExact(current)
+            && PyDict_GetItem(current, class_key_name) != nullptr;
         if (*p == '.') {
             const char* start = ++p;
             while (p < end && *p != '.' && *p != '[')
@@ -1778,7 +1787,7 @@ sj_resolve_ref_path(const char* path, Py_ssize_t length, PyObject* root)
             if (PyDict_Check(current)) {
                 next = PyDict_GetItem(current, key);   // empruntée
                 Py_XINCREF(next);
-                if (next == nullptr) {
+                if (next == nullptr && !enveloppe) {
                     // chemins « .2 » historiques sur une enveloppe de dict
                     // à clés non-str : même décodage que la forme ['clé']
                     PyObject* decodee = sj_decode_cle_ref(start, p - start);
@@ -1832,6 +1841,7 @@ sj_resolve_ref_path(const char* path, Py_ssize_t length, PyObject* root)
                    && !(*brut_fin == '\'' && brut_fin + 1 < end
                         && brut_fin[1] == ']'))
                 brut_fin++;
+            bool ambigue = false;
             auto cherche = [&](const char* k, Py_ssize_t n) -> PyObject* {
                 PyObject* trouve = nullptr;
                 // dict : la clé du chemin peut être le texte ENCODÉ d'une clé
@@ -1848,6 +1858,11 @@ sj_resolve_ref_path(const char* path, Py_ssize_t length, PyObject* root)
                     }
                     if (PyErr_Occurred())
                         PyErr_Clear();
+                    if (enveloppe && trouve != nullptr) {
+                        Py_CLEAR(trouve);
+                        ambigue = true;
+                        return nullptr;
+                    }
                 }
                 if (trouve == nullptr) {
                     PyObject* key = PyUnicode_FromStringAndSize(k, n);
@@ -1878,7 +1893,8 @@ sj_resolve_ref_path(const char* path, Py_ssize_t length, PyObject* root)
                     next = cherche(start, q - start);
                 }
             }
-            if (next == nullptr && echappe && brut_fin + 1 < end) {
+            if (next == nullptr && echappe && !ambigue
+                && brut_fin + 1 < end) {
                 next = cherche(start, brut_fin - start);
                 fin_cle = brut_fin;
             }
@@ -1937,7 +1953,8 @@ resolve_ref_path_fn(PyObject* Py_UNUSED(self), PyObject* args)
     const char* path = PyUnicode_AsUTF8AndSize(path_obj, &path_length);
     if (path == nullptr)
         return nullptr;
-    PyObject* resolved = sj_resolve_ref_path(path, path_length, root);
+    PyObject* resolved = sj_resolve_ref_path(path, path_length, root,
+                                             false);
     if (resolved == nullptr)
         Py_RETURN_NONE;
     return resolved;
@@ -2154,6 +2171,9 @@ struct PyHandler {
     bool deferB64;
     PyObject* typeValuesCache = nullptr;   // réf forte, dict partagé ou nullptr
     PyObject* rootObject = nullptr;        // réf forte, racine (résolution $ref)
+    // itération : place « root[N] » du maillon décodé seul (vide sinon). Ses
+    // $ref partent de la racine du FICHIER, rootObject n'est que le maillon
+    std::string refPrefixe;
     bool rootAttrSet;
     std::unordered_map<std::string, PyObject*> decodePlans;  // réfs possédées
     // classes dont la charge __init__/__new__[0] est du base64 à décoder
@@ -2940,6 +2960,23 @@ struct PyHandler {
         return true;
     }
 
+    // chemin d'un $ref suivi depuis la racine du parse. Un chemin
+    // « root[M]… » hors du maillon itéré n'est pas suivi : pris depuis le
+    // maillon, il désignerait un AUTRE objet, sans erreur
+    PyObject* SuitChemin(const char* str, Py_ssize_t length) {
+        const size_t lg = refPrefixe.size();
+        if (lg == 0 || length < 4 || (length > 4 && str[4] != '['))
+            return sj_resolve_ref_path(str, length, rootObject, true);
+        if (length > 5 && str[5] == '\'')
+            return sj_resolve_ref_path(str, length, rootObject, true);
+        if ((size_t) length < lg || memcmp(str, refPrefixe.data(), lg) != 0)
+            return nullptr;
+        std::string relatif("root");
+        relatif.append(str + lg, (size_t) length - lg);
+        return sj_resolve_ref_path(relatif.data(), (Py_ssize_t) relatif.size(),
+                                   rootObject, true);
+    }
+
     // résolution directe d'un chemin $ref depuis le tampon de parse, sans
     // chaîne python ni dict intermédiaires. Rend une réf FORTE, ou nullptr
     // sans erreur posée (réf en avant, cible encore à l'état d'enveloppe,
@@ -2962,8 +2999,7 @@ struct PyHandler {
         // ouvertes doivent être pleines pour que le parcours depuis la
         // racine retrouve leurs éléments déjà lus
         VerseTout();
-        PyObject* resolu = sj_resolve_ref_path(str, (Py_ssize_t) length,
-                                               rootObject);
+        PyObject* resolu = SuitChemin(str, (Py_ssize_t) length);
         if (resolu == nullptr)
             return nullptr;
         if (resolu == dictCourant || !SjCibleRef(&resolu)) {
@@ -4788,8 +4824,7 @@ struct PyHandler {
                         const char* path_str = PyUnicode_AsUTF8AndSize(
                             ref_path, &path_length);
                         resolved = (path_str == nullptr) ? nullptr
-                            : sj_resolve_ref_path(path_str, path_length,
-                                                  rootObject);
+                            : SuitChemin(path_str, path_length);
                         if (path_str == nullptr)
                             PyErr_Clear();
                         if (resolved != nullptr) {
@@ -6123,9 +6158,11 @@ static PyObject*
 do_decode(PyObject* decoder, const char* jsonStr, Py_ssize_t jsonStrLen,
           PyObject* jsonStream, size_t chunkSize, PyObject* objectHook,
           unsigned numberMode, unsigned datetimeMode, unsigned uuidMode,
-          unsigned parseMode)
+          unsigned parseMode, Py_ssize_t refRang)
 {
     PyHandler handler(decoder, objectHook, datetimeMode, uuidMode, numberMode);
+    if (refRang >= 0)
+        handler.refPrefixe = "root[" + std::to_string(refRang) + "]";
     Reader reader;
 
     // pause du GC generationnel pendant le parse : tout ce qui est construit
@@ -6268,7 +6305,8 @@ do_decode(PyObject* decoder, const char* jsonStr, Py_ssize_t jsonStrLen,
 
 
 static PyObject*
-decoder_raw_decode(PyObject* self, PyObject* jsonObject, PyObject* chunkSizeObj)
+decoder_raw_decode(PyObject* self, PyObject* jsonObject, PyObject* chunkSizeObj,
+                   Py_ssize_t refRang = -1)
 {
     size_t chunkSize = 65536;
 
@@ -6337,7 +6375,7 @@ decoder_raw_decode(PyObject* self, PyObject* jsonObject, PyObject* chunkSizeObj)
     } rendVue{&vueBytearray, &tientVue};
     PyObject* result = do_decode(self, jsonStr, jsonStrLen, jsonObject, chunkSize, nullptr,
                                  d->numberMode, d->datetimeMode, d->uuidMode,
-                                 d->parseMode);
+                                 d->parseMode, refRang);
 
     if (asUnicode != nullptr)
         Py_DECREF(asUnicode);
@@ -6353,18 +6391,21 @@ decoder_decode_fn(PyObject* self, PyObject* args, PyObject* kwargs)
     static char const* kwlist[] = {
         "json",
         "chunk_size",
+        "ref_rang",
         nullptr
     };
     PyObject* jsonObject;
     PyObject* chunkSizeObj = nullptr;
+    Py_ssize_t refRang = -1;   // place du maillon dans sa liste (itération)
 
-    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "O|$O",
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "O|$On",
                                      (char**) kwlist,
                                      &jsonObject,
-                                     &chunkSizeObj))
+                                     &chunkSizeObj,
+                                     &refRang))
         return nullptr;
 
-    return decoder_raw_decode(self, jsonObject, chunkSizeObj);
+    return decoder_raw_decode(self, jsonObject, chunkSizeObj, refRang);
 }
 
 
@@ -13559,7 +13600,7 @@ module_exec(PyObject* m)
 // Numéro d'interface avec serializejson/__init__.py (_INTERFACE), comparé à
 // l'import (PUB-11) : l'augmenter des DEUX côtés dès qu'un changement du C et
 // du Python ne vont pas l'un sans l'autre.
-#define SJ_INTERFACE 1
+#define SJ_INTERFACE 2
 
     if (PyModule_AddIntConstant(m, "_sj_interface", SJ_INTERFACE)
         || PyModule_AddIntConstant(m, "DM_NONE", DM_NONE)

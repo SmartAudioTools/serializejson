@@ -1366,6 +1366,12 @@ def instance(
 valid_char_for_var_name = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_")
 
 
+class RenvoiAmbigu(Exception):
+    """Chemin traversant un dict encore à l'état d'enveloppe, dont les clés sont
+    les graphies ÉCRITES ("2" pour l'entier 2, "'2'" pour la chaîne) : à suivre
+    à la fin du document. Même règle que sj_resolve_ref_path [DAT-22]"""
+
+
 def from_name(path, accept_dict_as_object=False, materialize=None, **variables):
     """Voir `_from_name` ; relit aussi les chemins de l'ANCIENNE grammaire.
 
@@ -1376,6 +1382,8 @@ def from_name(path, accept_dict_as_object=False, materialize=None, **variables):
     """
     try:
         return _from_name(path, accept_dict_as_object, materialize, **variables)
+    except RenvoiAmbigu:
+        raise
     except Exception:
         neuf = _chemin_ancien_vers_neuf(path) if "\\" in path else path
         if neuf == path:
@@ -1549,6 +1557,10 @@ def _from_name(path, accept_dict_as_object=False, materialize=None, **variables)
                             from serializejson import _decode_cle
                             cle = _decode_cle(key)
                             if cle is not key and cle in current:
+                                # materialize : le document se lit encore
+                                if (materialize is not None
+                                        and "__class__" in current):
+                                    raise RenvoiAmbigu(path)
                                 current = current[cle]
                             else:
                                 current = current[key]

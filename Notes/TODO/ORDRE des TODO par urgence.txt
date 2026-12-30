@@ -26,9 +26,10 @@ fausse > défaut atteint par l'API usuelle > robustesse rare > outillage > propr
 5. Filet avant toute publication
    PUB-2   tests de non-régression des bloquants
 6. Données fausses dans des cas moins courants
+   DAT-28  dict à clé tuple : document valide illisible (renvoi dans un tuple)
    DAT-26  renvoi brut laissé en silence dans un tuple
    DAT-27  encoder(obj, fp=flux) et fork pendant un append
-   API-18  itération, $ref en argument de construction
+   API-19  itération : arrêt après une erreur de lecture d'un élément
    API-20  itération : fichier mal formé ou tronqué accepté sans erreur
    API-21  itération abandonnée : fil et fichier ouverts jusqu'au gc suivant
    DAT-4   numpy ordre d'octets inverse

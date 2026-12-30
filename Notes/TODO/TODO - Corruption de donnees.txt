@@ -118,3 +118,13 @@ urgence avec les items par ordre décroissant d'urgence ».
     Trouvé à la relecture de DAT-23 (W13), exécuté, préexistant. Depuis le __reduce__ de l'objet ajouté,
     encoder(obj, fp=le même flux) mêle les deux écritures sans erreur (garde à poser dans le C) ; un os.fork() dont l'enfant
     poursuit la sérialisation y finit en plantage (« free(): invalid pointer »), le fichier du parent reste correct.
+
+[FAIT W13 - 30/12/2026] load(iterator=True) : un $ref rendait un autre objet en silence [DAT-22]
+    Trouvé en corrigeant API-18, préexistant : le chemin, écrit depuis la racine du fichier, était suivi depuis l'élément.
+    Aussi loads(dotdict=True) : clés 2 et "2" d'un même dict confondues pendant la lecture.
+
+[A FAIRE - 30/12/2026] Dict à clé tuple : document valide illisible si un renvoi vise l'intérieur d'un tuple [DAT-28]
+    Trouvé par W13 au fuzz, exécuté (3.13), préexistant. x = [1] ; loads(dumps([{(1, 2): [(x,), x]}])) lève TypeError
+    "'builtin_function_or_method' object is not subscriptable" : le renvoi root[0]['[1,2]'][0].__new__[0] échoue dans
+    from_name. Le fichier est écrit sans avertissement. Même document à clé str, int ou bytes : relu juste.
+    Piste : from_name doit traiter .__new__ d'un tuple déjà construit comme le tuple lui-même.

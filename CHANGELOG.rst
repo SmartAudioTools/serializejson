@@ -70,6 +70,11 @@ Unreleased
   every json document it holds: some were silently lost when one contained a list
 * fix: ``load(iterator=True)`` left raw ``{"$ref": ...}`` dicts inside deque,
   OrderedDict, defaultdict and other dict or list subclasses
+* fix: ``load(iterator=True)`` could silently give a wrong object for a
+  ``$ref`` inside an element, and gave the unresolved ``$ref`` to constructors.
+  A ``$ref`` to another element of the list now raises ``ValueError``.
+  ``loads(dotdict=True)`` had the same wrong object with keys like ``2`` and
+  ``"2"`` in one dict
 * note: ``work_factor`` and ``serializejson.jsonpath`` (json path of a loaded
   object) are reachable but not listed in ``__all__``
 
