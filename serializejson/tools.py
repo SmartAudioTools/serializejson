@@ -299,7 +299,7 @@ def getstate(
         filter_ = "_"
     _getattribute = self.__getattribute__
     _dict = getattr(self, "__dict__", {})
-    has_slots = hasattr(self, "__slots__")
+    has_slots = hasattr(type(self), "__slots__")
 
     if (properties is True) or (getters is True):
         (
@@ -556,7 +556,7 @@ def setstate(
             if key not in state:
                 state[key] = default_value
 
-    if setters is True or properties is True or hasattr(self, "__slots__"):
+    if setters is True or properties is True or hasattr(type(self), "__slots__"):
         (
             slots,
             class_properties,
@@ -902,10 +902,11 @@ def tuple_from_instance(obj, protocol=4):
             if len(tuple_) < 6:
                 tuple_ += (None,) * (6 - len(tuple_))
             return tuple_
-        # __serializejson__ method
-        tuple_from_type = getattr(obj, "__serializejson__", None)
-        if tuple_from_type is not None:
-            tuple_ = tuple_from_type()
+        # __serializejson__ method, cherchée sur la CLASSE comme toute méthode
+        # spéciale : un __getattr__ d'instance peut lever autre chose
+        # qu'AttributeError (dict.__getitem__) ou rendre None (dict.get)
+        if getattr(obj.__class__, "__serializejson__", None) is not None:
+            tuple_ = obj.__serializejson__()
             if len(tuple_) < 6:
                 tuple_ += (None,) * (6 - len(tuple_))
             return tuple_
@@ -1120,11 +1121,11 @@ def generic__reduce_ex__(self, protocol=4):
     ):
         return self.__reduce__()
     state, dictitems, listitems = None, None, None
-    if hasattr(self, "__getstate__"):
+    if hasattr(type(self), "__getstate__"):
         state = self.__getstate__()
     else:
         # state = getstate(self,filter_ = None,sort_keys = False)
-        if hasattr(self, "__slots__"):
+        if hasattr(type(self), "__slots__"):
             slots = dict()
             for slot in slots_from_class(type(self)):
                 if hasattr(self, slot):
@@ -1138,7 +1139,7 @@ def generic__reduce_ex__(self, protocol=4):
     if isinstance(self, MutableSequence):
         listitems = iter(self)
 
-    if hasattr(self, "__getnewargs_ex__"):
+    if hasattr(type(self), "__getnewargs_ex__"):
         new_args, kwargs = self.__getnewargs_ex__()
         return (
             __newobj_ex__,
@@ -1147,7 +1148,7 @@ def generic__reduce_ex__(self, protocol=4):
             listitems,
             dictitems,
         )
-    elif hasattr(self, "__getnewargs__"):
+    elif hasattr(type(self), "__getnewargs__"):
         new_args = self.__getnewargs__()
         return __newobj__, (self.__class__, *new_args), state, listitems, dictitems
     else:
@@ -1282,7 +1283,7 @@ def instance(
             return instance(**__class__)
         elif isinstance(__class__, type):  # isclass, sans l'appel python
             class_ = __class__
-        elif not isinstance(__class__, notInstanceTypes) and hasattr(
+        elif type(__class__) not in notInstanceTypes and hasattr(
             __class__, "__new__"
         ):
             # isInstance en ligne : une instance DÉJÀ construite (mode
@@ -1330,10 +1331,14 @@ def instance(
                 inst = class_(__init__)
 
     if __items__:
-        try:
-            inst.update(__items__)
-        except Exception:  # pas KeyboardInterrupt [API-9]
+        if isinstance(inst, list):
+            # avant update : un dérivé de list peut en avoir une à lui [DAT-31]
             inst.extend(__items__)
+        else:
+            try:
+                inst.update(__items__)
+            except Exception:  # pas KeyboardInterrupt [API-9]
+                inst.extend(__items__)
 
     if __dict__ is not None:
         # partage physique du __dict__ (clé "__dict__" écrite par l'encodeur
@@ -1345,7 +1350,7 @@ def instance(
         __state__ = argsSup
 
     if __state__:
-        if hasattr(inst, "__setstate__"):
+        if hasattr(type(inst), "__setstate__"):
             # j'ai du remplacer hasMethod(inst,"__setstate__") par hasattr(inst,"__setstate__") pour pouvoir deserialiser des sklearn.tree._tree.Tree en json "__setstate__" n'est pas reconnu comme étant une methdoe !? alors que bien là .
             inst.__setstate__(__state__)
         else:

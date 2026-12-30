@@ -79,6 +79,10 @@ Unreleased
   both keys. The format is unchanged, existing documents now load correctly
 * note: ``work_factor`` and ``serializejson.jsonpath`` (json path of a loaded
   object) are reachable but not listed in ``__all__``
+* fix: an instance of a class derived from ``dict`` or ``list`` lost its items
+  when written (only its attributes were); they are now written under
+  ``"__items__"``, as for ``OrderedDict`` and ``deque``. Documents written before
+  do not contain the lost items
 
 Version 0.4.0
 -------------

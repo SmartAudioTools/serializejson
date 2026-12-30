@@ -26,6 +26,11 @@ fausse > défaut atteint par l'API usuelle > robustesse rare > outillage > propr
 5. Filet avant toute publication
    PUB-2   tests de non-régression des bloquants
 6. Données fausses dans des cas moins courants
+   DAT-32  clé "__class__" d'un dict partagé : autre objet en silence
+   DAT-33  defaultdict imbriqué : default_factory perdu en silence
+   DAT-34  dérivé de dict : clé et attribut de même nom partagés
+   DAT-35  dérivé de dict qui est son propre __dict__ : illisible
+   DAT-36  mise à jour : dérivé partagé illisible, attribut "__new__" en trop
    DAT-30  même objet deux fois en argument d'un constructeur : illisible
    DAT-28  dict à clé tuple : document valide illisible (renvoi dans un tuple)
    DAT-26  renvoi brut laissé en silence dans un tuple

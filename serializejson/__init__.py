@@ -568,6 +568,14 @@ def _retiens_chemin(obj, chemin):
 # entier lu par le C (2 deque, 3 Counter, 4 OrderedDict, 5 defaultdict)
 _collections_natives = {deque: 2, Counter: 3, OrderedDict: 4, defaultdict: 5}
 
+# __reduce__ qui rendent les éléments à part (écrits sous "__items__")
+_reduce_a_elements = (
+    object.__reduce__,
+    deque.__reduce__,
+    OrderedDict.__reduce__,
+    defaultdict.__reduce__,
+)
+
 
 # les seuls flux dont write() dépose les octets tels quels dans le descripteur.
 # Volontairement une LISTE BLANCHE de classes, et non un test sur la présence
@@ -2200,6 +2208,9 @@ class Encoder(rapidjson.Encoder):
                 or class_has_user_getstate(class_)
                 or hasattr(class_, "__getnewargs__")
                 or hasattr(class_, "__getnewargs_ex__")
+                # dérivée de dict ou de list : ses éléments ("__items__") ne
+                # sont pas des attributs, que ce plan écrit seuls [DAT-31]
+                or issubclass(class_, (dict, list))
             ):
                 return None
             slots_names = None
@@ -2391,7 +2402,7 @@ class Encoder(rapidjson.Encoder):
             if (
                 (type(state) is not dict)
                 or (
-                    hasattr(inst, "__setstate__")
+                    hasattr(type(inst), "__setstate__")
                     and not all_keys_are_str(state)
                 )
                 or _state_has_reserved_key(state)
@@ -3660,7 +3671,31 @@ class Decoder(rapidjson.Decoder):
                         obj.clear()
                         obj.update(self._exploreDictToReCreateObjects(loaded_node))
                         return obj
-                    if hasattr(obj, "__setstate__"):
+                    if isinstance(obj, (dict, list, deque)) and (
+                        hasattr(obj, "__dict__") or hasattr(obj_class, "__slots__")
+                    ):
+                        # éléments d'un dérivé de dict, list, deque : remplacés
+                        # d'un bloc, ils ne sont pas des attributs. Les autres
+                        # types sont recréés plus bas [DAT-31]
+                        items = loaded_node.pop("__items__", None)
+                        if items is not None:
+                            if isinstance(items, dict):
+                                items = self._exploreDictToReCreateObjects(items)
+                            else:
+                                items = self._exploreListToReCreateObjects(items)
+                            obj.clear()
+                            if isinstance(obj, dict):
+                                obj.update(items)
+                            else:
+                                obj.extend(items)
+                        elif (
+                            obj_class.__reduce__ in _reduce_a_elements
+                            and obj_class.__reduce_ex__ is object.__reduce_ex__
+                        ):
+                            # aucun élément écrit = objet vide, sauf si la
+                            # classe transmet son contenu autrement
+                            obj.clear()
+                    if hasattr(obj_class, "__setstate__"):
                         # j'ai du remplacer hasMethod(inst,"__setstate__") par hasattr(inst,"__setstate__") pour pouvoir deserialiser des sklearn.tree._tree.Tree en json "__setstate__" n'est pas reconnu comme étant une methdoe !? alors que bien là .
                         if "__state__" in loaded_node:
                             obj.__setstate__(loaded_node["__state__"])
@@ -3673,7 +3708,7 @@ class Decoder(rapidjson.Decoder):
                     if hasattr(obj, "__dict__"):
                         # A REVOIR : ne marche pas avec les slots
                         obj_keys = set(obj.__dict__)
-                    if hasattr(obj, "__slots__"):
+                    if hasattr(obj_class, "__slots__"):
                         if obj_keys is None:
                             obj_keys = set()
                         for slot in slots_from_class(obj_class):
@@ -4467,7 +4502,7 @@ def _replace_ref_placeholders(root, placeholders):
                     node.__dict__ = replacement
                     node_dict = replacement
                 stack.append(node_dict)
-            if hasattr(node, "__slots__"):
+            if hasattr(type(node), "__slots__"):
                 for slot in slots_from_class(type_node):
                     if hasattr(node, slot):
                         value = getattr(node, slot)

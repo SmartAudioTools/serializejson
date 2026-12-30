@@ -137,3 +137,33 @@ urgence avec les items par ordre décroissant d'urgence ».
 [A FAIRE - 30/12/2026] Même objet deux fois en argument d'un constructeur : document illisible [DAT-30]
     Trouvé par le Superviseur, exécuté (3.13), préexistant. __reduce__ = (L, (a, a)) : loads(dumps([L(a, a)])) lève
     TypeError "'L' object is not subscriptable" ; le renvoi est root[0].__init__[0]. Écrit sans avertissement.
+
+[FAIT W13 - 30/12/2026] Classe dérivée de dict ou de list : contenu perdu en silence à l'écriture [DAT-31]
+    Notes/DONE/2026-12-30 - Derives de dict et list.md
+    Trouvé par le Superviseur, exécuté (3.13), préexistant. class D(dict) ; dumps(D(a=1)) écrivait {"__class__":"…D"}.
+
+[A FAIRE - 30/12/2026] Clé "__class__" d'un dict partagé : le second exemplaire est un autre objet, en silence [DAT-32]
+    Trouvé par le Superviseur, exécuté (3.13), préexistant. d = {"__class__": [3], "a": [2]} ;
+    loads(dumps({"x": d, "y": d})) rend y = [3]. [d, d] : faux par défaut, juste avec rehydrate=False.
+
+[A FAIRE - 30/12/2026] defaultdict imbriqué : default_factory perdu et clé "$ref" en trop, en silence [DAT-33]
+    Trouvé par le Superviseur, exécuté (3.13), préexistant. y = [1] ;
+    [defaultdict(list, {"k": y, "t": defaultdict(list, {"m": y})})] : l'intérieur revient avec default_factory = None et
+    une clé "$ref": "root[0].__init__". Juste si le defaultdict est la racine.
+
+[A FAIRE - 30/12/2026] Dérivé de dict ayant une clé et un attribut de même nom, tous deux partagés [DAT-34]
+    Trouvé par W13, exécuté (3.13). root[0].x rend la clé au lieu de l'attribut : sj_resolve_ref_path teste
+    PyDict_Check, il faut PyDict_CheckExact. Changement de C : à joindre au lot DAT-30.
+    Même lot : par défaut (rehydrate), un dérivé de dict, list ou OrderedDict vivant (obj=) est remplacé par un objet
+    neuf au contenu juste, au lieu d'être mis à jour sur place ; avec rehydrate=False il est mis à jour sur place.
+    Et (Superviseur) un dérivé écrit VIDE dont __init__ a un argument, vivant non vide : garde ses anciens éléments,
+    en silence. Idem pour un dérivé de Counter.
+
+[A FAIRE - 30/12/2026] Dérivé de dict qui est son propre __dict__ (self.__dict__ = self) : illisible [DAT-35]
+    Trouvé par le Superviseur, exécuté (3.13), préexistant. « try to restore object to a no dictionary state » ;
+    [o, o] : un attribut "$ref" en trop, en silence. pickle réussit.
+
+[A FAIRE - 30/12/2026] Mise à jour (obj=, rehydrate=False) : dérivé partagé, et classe à __getnewargs__ [DAT-36]
+    Trouvé par le Superviseur, exécuté (3.13), préexistant. o.c = o.d = D(a=1) : TypeError « unhashable » dans
+    _exploreToUpdate (la "__class__" du noeud déjà visité est devenue l'instance). Classe à __getnewargs__ : attribut
+    "__new__" en trop, en silence.
