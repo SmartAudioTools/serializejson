@@ -23,6 +23,12 @@ urgence avec les items par ordre décroissant d'urgence ».
     W7 29/12 : non fait (rang 7) — refonte : serialize_parameters est lu par le C comme objet
     inscrit ; le rendre propre au fil (contextvars ou threading.local relu par le C) change
     son accès dans les greffons. À reprendre seul.
+    W11 29/12 : hors périmètre, passé à W12. Constat : `_update_serialize_parameters` fait
+    `serialize_parameters.__dict__.update(self.__dict__)` + `plugins_parameters` : TOUS les attributs, pas 8 noms,
+    donc des propriétés sur 8 noms ne suffisent pas. Deux voies : `__getattribute__` de module (≈ 0,2 µs par lecture
+    Python) ou lecteurs réécrits vers l'encodeur courant ; coût à mesurer sur le pire cas avant de choisir.
+    tests/test_fils_parametres.py : deux fils ROUGE 3/3 sur HEAD (xfail strict) ; imbriqué VERT sur HEAD, cause non
+    creusée (le greffon ne relit pas le module après retour : poussée mise en cache quelque part ?) — à creuser d'abord.
 
 [FAIT W7 - 29/12/2026] mtScratch partagé par l'Encoder alors que le GIL est rendu [FIL-5]
     rapidjson.cpp:6928, 7008 ; deux fils sur un même Encoder (listes >= 32 768 nombres). À vérifier.

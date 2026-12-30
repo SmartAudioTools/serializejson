@@ -44,7 +44,7 @@ urgence avec les items par ordre décroissant d'urgence ».
     W8 a fait : getters/setters/properties en dict, popitem -> pop, %s substitué, 7 except: nus -> except
     Exception (tests test_api9_*).
 
-[FAIT W11 - 30/12/2026 sha au commit suivant] Reste des mineurs d'API-9 [API-12] — partie greffon Qt faite (W10, commit « Chiffrement, greffon Qt… » du 29/12, voir son DONE) ; reste la partie __init__.py (W9)
+[FAIT W11 - 30/12/2026 dd9aaee] Reste des mineurs d'API-9 [API-12] — partie greffon Qt faite (W10, commit « Chiffrement, greffon Qt… » du 29/12, voir son DONE) ; reste la partie __init__.py (W9)
     Greffon Qt : QIcon.__eq__ faux à tailles multiples ; remove = "brush" chaîne ; sys.argv écrit ; assert ok
     sous -O ; QBitmap.fromData non autorisé. Doublons _default_one_line/default, _cle_json/default.
     __version__ peut rester non défini. image_conversion dépend de sys.modules posés par le greffon Qt.

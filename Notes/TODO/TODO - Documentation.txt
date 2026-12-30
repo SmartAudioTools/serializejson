@@ -6,7 +6,7 @@ Baptiste, 28/12/2026 12:33 : « il faudrait faire un plan et un liste de fichier
 urgence avec les items par ordre décroissant d'urgence ».
 (La promesse « safely load untrusted » est en [SEC-4], plus urgente.)
 
-[FAIT W11 - 30/12/2026 sha au commit suivant] Docstring du module = vieux README (Python 3.7, python-blosc) [DOC-4]
+[FAIT W11 - 30/12/2026 c35da07] Docstring du module = vieux README (Python 3.7, python-blosc) [DOC-4]
     __init__.py:1-60 ; encryption_key absent de la docstring du Decoder ; « s » au lieu de « json » (2679) ;
     bloc mort 999-1013.
 

@@ -236,3 +236,11 @@ FIL-4, relevé fait pour le plan :
 Tests : `test_fp_ferme_par_l_appelant_n_ecrit_nulle_part` (rouge avant : « HELLO1\n] »),
 `test_close_en_echec_ne_range_pas_d_index` (rouge avant : index présent ; index_threshold=1 nécessaire, sous le
 seuil il n'y a pas d'index ; descripteur rendu inutilisable par dup2 de /dev/null, jamais par os.close : le numéro libéré était repris par un autre fichier puis refermé par fp, retenu par la trace de pytest.raises — EBADF dans test_blosc2 à la 1re passe PGO). Hors périmètre noté : DAT-19 (fork + exit avec un append ouvert, HEAD aussi).
+
+## Clôture W11 (30/12, 01 h 50)
+
+Commits : 755b524 (DAT-11), 6825d6e (DAT-15), 07c9e18 (CRA-10), c35da07 (DOC-4), dd9aaee (API-12), puis ce
+commit documentaire : `tests/test_fils_parametres.py` (FIL-4, xfail strict : deux fils rouge, imbriqué vert ×3 ;
+1 passé 1 xfail sous 3.12, 3.13, 3.14), constat FIL-4 au TODO Fils (passé à W12), doubles marqueurs
+« [FAIT][A FAIRE] » du TODO Propreté nettoyés, shas posés sur DOC-4 et API-12. Restent ouverts : CRA-10b,
+DAT-16, DAT-18 à DAT-20, API-13, DOC-6, FIL-4.
