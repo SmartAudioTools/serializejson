@@ -246,12 +246,22 @@ urgence avec les items par ordre décroissant d'urgence ».
     à plat dans l'enveloppe et d écrit deux fois. pickle garde le partage. 21 documents tirés au hasard sur 573.
     Le document ne dit pas que c'était le même dict : corriger demande un changement de FORMAT, décision de Baptiste.
 
-[A FAIRE - 31/12/2026] __setstate__ qui modifie sur place un conteneur imbriqué de son état : renvois faux [DAT-47]
+[FAIT W13 - 01/01/2027] __setstate__ qui modifie sur place un conteneur imbriqué de son état : renvois faux [DAT-47]
+    Voir Notes/DONE/2027-01-01 - Etat modifie sur place par setstate.md.
     Trouvé par le relecteur de W13, exécuté (3.13), préexistant (fa311f5) : la copie de l'état gardée pour les renvois [DAT-44]
     n'est que de surface. e["w"].reverse() sur [R(w=[a, b]), a, b] rend a et b échangés, EN SILENCE ;
     e["w"].pop(0) lève IndexError, e["w"].pop("k") KeyError. pickle relit les trois.
     Piste : copier aussi les list et dict imbriqués ; mesurer d'abord le coût sur les flux d'objets à __setstate__.
 
-[A FAIRE - 31/12/2026] Propriété du même nom que l'état écrit, qui rend une copie : partage perdu [DAT-48]
+[FAIT W13 - 01/01/2027] Propriété du même nom que l'état écrit, qui rend une copie : partage perdu [DAT-48]
+    Voir Notes/DONE/2027-01-01 - Etat modifie sur place par setstate.md.
     Trouvé par le relecteur de W13, exécuté (3.13), préexistant (fa311f5) : l'état écrit self._w sous « w », et la propriété w
     rend list(self._w) ; loads(dumps([o, o._w, u])) donne r[0]._w is not r[1]. pickle garde le partage.
+
+[A FAIRE] __setstate__ réordonne une liste ANCÊTRE encore en cours de lecture : enveloppe brute laissée dedans [DAT-49]
+    Trouvé par le relecteur de W13 (fuzz de graphes à cycle), exécuté (3.13), préexistant (785b184), en silence :
+    P.__setstate__ fait s.w = e["w"]; s.w.reverse(). l = []; l += [l, P(l)] ; loads(dumps([l, l[1], l[1]])) rend dans l
+    un dict {"w": l} à la place d'un élément, et P deux fois au mauvais endroit. pickle rend [l, P].
+    Cause probable (lue, non prouvée) : la valeur finie remplace son enveloppe par sa POSITION dans le contenant, que
+    __setstate__ vient de changer. Autres formes : KeyError ou TypeError au suivi d'un renvoi.
+    Mesure : 579 documents sur 20 000 graphes aléatoires à cycles dont l'état est renversé sur place.

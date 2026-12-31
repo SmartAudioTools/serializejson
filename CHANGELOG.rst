@@ -168,6 +168,12 @@ Unreleased
   ``[g, x]`` raised ``AttributeError`` when ``g.__setstate__`` keeps ``x``
   under another name than the one it was written under. Documents already
   written become readable, the format does not change
+* fix: when a ``__setstate__`` modifies in place a list, a deque or a dict of
+  its state (``reverse``, ``pop``, ``clear``...), the objects shared with the
+  rest of the document are found again: ``loads`` gave one in place of another,
+  or raised ``IndexError`` or ``KeyError``
+* fix: a list written from ``self._w`` under the name ``w``, where the property
+  ``w`` returns a copy, stays shared with the rest of the document when read
 * fix: while iterating over a file, a ``JSONDecodeError`` raised by the
   constructor of an element (which itself reads some json) is raised for that
   element and the iteration can go on; it was reported as a malformed file, and

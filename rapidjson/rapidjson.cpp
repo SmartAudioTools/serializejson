@@ -1798,6 +1798,45 @@ sj_arguments_ecrits(PyObject* args, PyObject* objet, int rang = 1)   // emprunt�
 }
 
 
+static bool sj_est_deque(PyObject* o);
+
+
+// list, deque, dict et dérivés qui se lisent comme un dict (OrderedDict,
+// defaultdict) : 'l', 'd', ou 0
+static char
+sj_genre_conteneur(PyObject* o)
+{
+    if (PyList_CheckExact(o))
+        return 'l';
+    if (PyDict_CheckExact(o))
+        return 'd';
+    if (PyDict_Check(o)) {
+        static PyObject* nom = PyUnicode_InternFromString("__getitem__");
+        return nom != nullptr && _PyType_Lookup(Py_TYPE(o), nom)
+            == _PyType_Lookup(&PyDict_Type, nom) ? 'd' : 0;
+    }
+    return Py_TYPE(o)->tp_as_sequence != nullptr && sj_est_deque(o) ? 'l' : 0;
+}
+
+
+// Copie (list ou dict) d'un conteneur d'un état remis à __setstate__, qui a pu
+// le modifier sur place : rangée dans `args` sous l'adresse + 2, qu'aucun objet
+// n'a. Rend l'original s'il n'en a pas [DAT-47]
+static PyObject*
+sj_conteneur_ecrit(PyObject* args, PyObject* contenant)   // empruntée
+{
+    if (args == nullptr || !PyDict_Check(args)
+        || sj_genre_conteneur(contenant) == 0)
+        return contenant;
+    PyObject* cle = PyLong_FromSize_t((size_t) contenant + 2);
+    PyObject* paire = cle == nullptr ? nullptr : PyDict_GetItem(args, cle);
+    Py_XDECREF(cle);
+    if (cle == nullptr)
+        PyErr_Clear();
+    return paire == nullptr ? contenant : PyTuple_GET_ITEM(paire, 1);
+}
+
+
 // Un chemin traverse l'état ÉCRIT d'un objet, qui peut tenir autre chose sous
 // le même nom. ECRIT suit l'état et signale l'écart ; RELEVE le refait en
 // notant chaque pas ; VIVANT suit ce que l'objet tient, tant que c'est la
@@ -1920,6 +1959,26 @@ struct SjSuivi {
         Py_DECREF(suite);
         return trouve;
     }
+    // l'objet tient l'écrit lui-même, sous ce nom ou un autre : c'est lui qui
+    // compte, sans lire une propriété qui en rend une copie [DAT-48]
+    static bool tientEcrit(PyObject* objet, PyObject* ecrit, PyObject* args)
+    {
+        PyObject* attributs = PyObject_GetAttrString(objet, "__dict__");
+        const bool tient = attributs != nullptr && PyDict_Check(attributs)
+            && contient(attributs, ecrit, args);
+        Py_XDECREF(attributs);
+        PyErr_Clear();
+        return tient;
+    }
+    // propriété qui rend une autre copie à chaque lecture : aucune ne compte
+    static bool copieNeuve(PyObject* objet, PyObject* nom, PyObject* attribut)
+    {
+        PyObject* encore = PyObject_GetAttr(objet, nom);
+        const bool neuve = encore != nullptr && encore != attribut;
+        Py_XDECREF(encore);
+        PyErr_Clear();
+        return neuve;
+    }
     // parmi les états et contenants traversés AVANT ce pas : éléments, et
     // attributs d'un objet
     bool estEcrit(PyObject* objet, PyObject* ecrit, PyObject* args) const
@@ -1927,7 +1986,8 @@ struct SjSuivi {
         for (PyObject* c : ecrits) {
             if (c == ecrit)
                 break;
-            if ((PyDict_Check(c) || sj_est_suite(c)) && contient(c, objet, args))
+            if ((PyDict_Check(c) || sj_est_suite(c))
+                && contient(sj_conteneur_ecrit(args, c), objet, args))
                 return true;
             if (PyDict_CheckExact(c) || PyList_CheckExact(c)
                 || PyTuple_CheckExact(c))
@@ -2008,6 +2068,13 @@ sj_suit_ref_path(const char* path, Py_ssize_t length, PyObject* root,
         const bool enveloppe = pile != nullptr && PyDict_CheckExact(current)
             && PyDict_GetItem(current, class_key_name) != nullptr
             && sj_enveloppe_ouverte(current, *pile, miseAJour);
+        // « .x » d'un dérivé est son attribut
+        PyObject* contenu = *p == '[' || PyDict_CheckExact(current)
+            ? sj_conteneur_ecrit(args, current) : current;
+        if (contenu != current) {
+            Py_INCREF(contenu);
+            Py_SETREF(current, contenu);
+        }
         if (*p == '.') {
             const char* start = ++p;
             while (p < end && ((*p != '.' && *p != '[')
@@ -2075,17 +2142,18 @@ sj_suit_ref_path(const char* path, Py_ssize_t length, PyObject* root,
                 Py_INCREF(ecrit);
                 if (suivi.mode == SjSuivi::RELEVE)
                     suivi.garde(suivi.ecrits, etat);
-                else {
+                else if (!SjSuivi::tientEcrit(current, ecrit, args)) {
                     PyObject* attribut = PyObject_GetAttr(current, key);
                     if (attribut == nullptr)
                         PyErr_Clear();
-                    else if (suivi.mode == SjSuivi::VIVANT
-                             && sj_meme_genre(attribut, ecrit))
+                    else if (attribut == ecrit
+                             || !sj_meme_genre(attribut, ecrit)
+                             || SjSuivi::copieNeuve(current, key, attribut))
+                        Py_DECREF(attribut);
+                    else if (suivi.mode == SjSuivi::VIVANT)
                         Py_SETREF(ecrit, attribut);
                     else {
-                        if (attribut != ecrit
-                            && sj_meme_genre(attribut, ecrit))
-                            suivi.ecart = true;
+                        suivi.ecart = true;
                         Py_DECREF(attribut);
                     }
                 }
@@ -2836,6 +2904,7 @@ struct PyHandler {
         Py_XDECREF(rootObject);
         Py_XDECREF(argsEcrits);
         Py_XDECREF(argsEnCours);
+        Py_XDECREF(etatEnCours);
         while (nDictsLibres > 0)
             Py_DECREF(dictsLibres[--nDictsLibres]);
         ReleasePendingB64();
@@ -5018,6 +5087,138 @@ struct PyHandler {
             return false;
         }
         etatEnCours = etat;
+        return SjCopieImbriques(etat);
+    }
+
+    // copie les conteneurs imbriqués de l'état (sj_conteneur_ecrit), sauf ceux
+    // où aucun renvoi ne peut viser. Faux = erreur posée [DAT-47]
+    bool SjCopieImbriques(PyObject* etat) {
+        std::vector<PyObject*> pile;   // empruntés : l'état les tient
+        auto ajoute = [&](PyObject* v) {
+            if (!SjSimple(v)
+                && (PyTuple_CheckExact(v) || sj_genre_conteneur(v) != 0))
+                pile.push_back(v);
+        };
+        PyObject *cle, *valeur;
+        Py_ssize_t i = 0;
+        while (PyDict_Next(etat, &i, &cle, &valeur))
+            ajoute(valeur);
+        while (!pile.empty()) {
+            PyObject* c = pile.back();
+            pile.pop_back();
+            const bool dict = PyDict_Check(c);
+            const bool tuple = PyTuple_CheckExact(c);
+            const Py_ssize_t refs = Py_REFCNT(c);
+            // l'état et sa copie comptent pour 2
+            const bool partage = refs > (tuple ? 1 : 2);
+            bool cible = partage || SjTientCible(c);
+            if (!cible)
+                continue;   // rien à copier ni à retenir
+            PyObject* id = nullptr;   // forte
+            if (refs > 1) {   // tenu ailleurs : déjà vu, ou encore ouvert ?
+                id = PyLong_FromSize_t((size_t) c + 2);
+                const int deja = id == nullptr ? -1
+                    : argsEcrits == nullptr ? 0
+                    : PyDict_Contains(argsEcrits, id);
+                bool ouvert = false;   // ancêtre incomplet, désigné par un renvoi
+                for (const HandlerContext& niveau : stack)
+                    ouvert = ouvert || niveau.object == c
+                        || niveau.envClass == c   // instance déjà créée
+                        || (niveau.object != nullptr && !PyList_CheckExact(c)
+                            && PyDict_CheckExact(niveau.object)
+                            && PyDict_GetItem(niveau.object, class_key_name)
+                                == c);
+                if (deja != 0 || ouvert) {
+                    Py_XDECREF(id);
+                    if (deja < 0)
+                        return false;
+                    continue;
+                }
+            }
+            if (partage)
+                cible = SjTientCible(c);
+            // sans copie utile : retenu tel quel s'il est partagé, sinon n
+            // états le balaieraient n fois
+            PyObject* copie = nullptr;   // forte
+            if (!cible || tuple) {
+                if (partage)
+                    copie = Py_NewRef(c);
+            } else if ((copie = SjCopieBrute(c, dict))
+                       == nullptr) {
+                Py_XDECREF(id);
+                return false;
+            }
+            if (copie != nullptr) {
+                if (id == nullptr)
+                    id = PyLong_FromSize_t((size_t) c + 2);
+                if (argsEcrits == nullptr)
+                    argsEcrits = PyDict_New();
+                PyObject* paire = id == nullptr || argsEcrits == nullptr
+                    ? nullptr : PyTuple_Pack(2, c, copie);
+                const bool range = paire != nullptr
+                    && PyDict_SetItem(argsEcrits, id, paire) == 0;
+                Py_XDECREF(paire);
+                Py_DECREF(copie);   // argsEcrits la tient
+                if (!range) {
+                    Py_XDECREF(id);
+                    return false;
+                }
+            }
+            Py_XDECREF(id);
+            if (!cible)
+                continue;
+            PyObject* suite = copie != nullptr ? copie : c;
+            if (dict)
+                for (i = 0; PyDict_Next(suite, &i, &cle, &valeur);)
+                    ajoute(valeur);
+            else
+                for (i = 0; i < PySequence_Fast_GET_SIZE(suite); i++)
+                    ajoute(PySequence_Fast_GET_ITEM(suite, i));
+        }
+        return true;
+    }
+
+    // copie sans le code de l'utilisateur : keys() ou __iter__ d'un dérivé
+    // peut filtrer ou lever
+    static PyObject* SjCopieBrute(PyObject* c, bool dict) {
+        if (dict && PyDict_CheckExact(c))
+            return PyDict_Copy(c);
+        if (dict) {
+            PyObject* copie = PyDict_New();
+            PyObject *cle, *valeur;
+            for (Py_ssize_t i = 0;
+                 copie != nullptr && PyDict_Next(c, &i, &cle, &valeur);)
+                if (PyDict_SetItem(copie, cle, valeur) < 0)
+                    Py_CLEAR(copie);
+            return copie;
+        }
+        if (PyList_CheckExact(c))
+            return PyList_GetSlice(c, 0, PyList_GET_SIZE(c));
+        PyTypeObject* type = Py_TYPE(c);   // deque, par l'itérateur de sa base
+        while (type->tp_base != nullptr && type->tp_base != &PyBaseObject_Type)
+            type = type->tp_base;
+        PyObject* suite = type->tp_iter(c);
+        PyObject* copie = suite == nullptr ? nullptr : PySequence_List(suite);
+        Py_XDECREF(suite);
+        return copie;
+    }
+
+    // un renvoi peut-il viser l'intérieur de ce conteneur ?
+    static bool SjTientCible(PyObject* c) {
+        if (!PyDict_Check(c))
+            return !(PyTuple_CheckExact(c) || PyList_CheckExact(c))
+                || !SjSuiteSimple(c);
+        PyObject *cle, *valeur;
+        for (Py_ssize_t i = 0; PyDict_Next(c, &i, &cle, &valeur);)
+            if (!SjSimple(valeur))
+                return true;
+        return false;
+    }
+
+    static bool SjSuiteSimple(PyObject* suite) {   // list ou tuple
+        for (Py_ssize_t i = 0; i < PySequence_Fast_GET_SIZE(suite); i++)
+            if (!SjSimple(PySequence_Fast_GET_ITEM(suite, i)))
+                return false;
         return true;
     }
 
@@ -5035,12 +5236,7 @@ struct PyHandler {
     static bool SjArgsSansCible(PyObject* args) {
         if (SjSimple(args))
             return true;
-        if (!PyList_CheckExact(args))
-            return false;
-        for (Py_ssize_t i = 0; i < PyList_GET_SIZE(args); i++)
-            if (!SjSimple(PyList_GET_ITEM(args, i)))
-                return false;
-        return true;
+        return PyList_CheckExact(args) && SjSuiteSimple(args);
     }
 
     // leur charge est du texte (ou le tampon où il se décode), la forme d'un

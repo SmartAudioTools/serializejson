@@ -26,9 +26,8 @@ fausse > défaut atteint par l'API usuelle > robustesse rare > outillage > propr
 5. Filet avant toute publication
    PUB-2   tests de non-régression des bloquants
 6. Données fausses dans des cas moins courants
-   DAT-47  __setstate__ modifie sur place un conteneur imbriqué de son état : renvois faux, en silence
    DAT-46  dict rendu par __getstate__ et tenu ailleurs : partage perdu (décision de format)
-   DAT-48  propriété du même nom que l'état écrit, qui rend une copie : partage perdu
+   DAT-49  __setstate__ réordonne une liste ancêtre encore en cours de lecture : enveloppe brute dedans, en silence
    API-24  itération : séparateurs fautifs tolérés, fichier à BOM refusé
    API-25  mise en page différente entre append et dump (cosmétique)
    DAT-4   numpy ordre d'octets inverse
