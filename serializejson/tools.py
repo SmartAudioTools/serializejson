@@ -1069,6 +1069,16 @@ def tuple_from_reduce(func, args, state=None, listitems=None, dictitems=None, ob
         class_, initLargs, initArgs = args
         # if initLargs is not None:
         #    raise PicklingError("args[2] from apply args must be None for pickle compatibility")
+    elif (
+        obj is not None
+        and getattr(func, "__module__", "") is None
+        and getattr(func, "__name__", "") == "_unpickle_type"
+    ):
+        # sip (PyQt6) : _unpickle_type(module, nom, arguments) rappelle la
+        # classe. Elle est écrite elle-même : la fonction n'a pas de module, et
+        # l'autoriser autoriserait toute classe sip [API-31]
+        class_ = obj.__class__
+        initArgs = args[2]
     else:
         class_ = func
         initArgs = args

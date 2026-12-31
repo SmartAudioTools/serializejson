@@ -1,10 +1,12 @@
 ﻿import gc
+import json
 import os
 import time
 import weakref
 
 import pytest
 
+import rapidjson
 import serializejson
 
 
@@ -158,6 +160,52 @@ def test_iterator_ref_apres_erreur(tmp_path, monkeypatch, seuil):
     recu = _deroule(iter(serializejson.Decoder(str(path))))
     assert recu == [1, "erreur", [7, 8], [[9], [9]]]
     assert recu[3][0] is recu[3][1]
+
+
+class LitDuJson:
+    def __init__(self, texte):
+        self.lu = serializejson.loads(texte)
+
+
+@pytest.mark.parametrize("seuil", [0.0, float("inf")], ids=["fil", "direct"])
+@pytest.mark.parametrize("chunk", [7, 65536])
+@pytest.mark.parametrize("texte", ["{", "", "[1,", "x"])
+def test_iterator_constructeur_qui_lit_du_json(tmp_path, monkeypatch, seuil,
+                                               chunk, texte):
+    # API-28 : son erreur de lecture est celle de l'élément, pas du fichier
+    monkeypatch.setattr(serializejson, "_SEUIL_LECTURE_AVANCE", seuil)
+    path = tmp_path / "liste.json"
+    nom = LitDuJson.__module__ + ".LitDuJson"
+    refus = json.dumps({"__class__": nom, "__init__": [texte]})
+    bon = json.dumps({"__class__": nom, "__init__": ["[4]"]})
+    path.write_text("[%s, 1, %s, [2, %s], %s, 3]" % (refus, refus, refus, bon))
+    iterateur = iter(serializejson.Decoder(
+        str(path), chunk_size=chunk, authorized_classes=[LitDuJson]))
+    recu = []
+    while True:
+        try:
+            recu.append(next(iterateur))
+        except StopIteration:
+            break
+        except rapidjson.JSONDecodeError as erreur:
+            assert "element" not in str(erreur)
+            recu.append("erreur")
+    assert recu[:4] == ["erreur", 1, "erreur", "erreur"]
+    assert recu[4].lu == [4] and recu[5:] == [3]
+
+
+def test_iterator_defaut_du_fichier_apres_constructeur(tmp_path):
+    # le défaut du fichier, lui, garde son message
+    path = tmp_path / "liste.json"
+    path.write_text('[{"__class__": "%s.LitDuJson", "__init__": ["{"]}, 1, {"a": '
+                    % LitDuJson.__module__)
+    iterateur = iter(serializejson.Decoder(
+        str(path), authorized_classes=[LitDuJson]))
+    with pytest.raises(rapidjson.JSONDecodeError):
+        next(iterateur)
+    assert next(iterateur) == 1
+    with pytest.raises(rapidjson.JSONDecodeError, match="not closed"):
+        next(iterateur)
 
 
 @pytest.mark.parametrize("usage", ["neuf", "iter", "next", "loads"])

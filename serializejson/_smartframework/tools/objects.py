@@ -1,18 +1,17 @@
 ﻿from ..tools.dictionaries import remove
 import inspect
-import math
+import collections
+from pathlib import PurePath
+import sys
 import _ctypes
 import types
 from collections import OrderedDict
 
 try:
     import numpy
-    from numpy import isnan
 
     use_numpy = True
 except:
-    from math import isnan
-
     use_numpy = False
 
 
@@ -21,131 +20,201 @@ def from_id(obj_id):
     return _ctypes.PyObj_FromPtr(obj_id)
 
 
-def deepCompare(a, b, return_reason=False):
-    checked = False
-    if type(a) != type(b):
-        if return_reason:
-            return False, type(a), type(b)
-        return False
+_QT_CORE_MODULES = ("PySide6.QtCore", "PySide2.QtCore", "PyQt6.QtCore", "PyQt5.QtCore")
+
+
+def _signal_types():
+    """(types de signal lié, types de signal de classe) des bindings Qt importés."""
+    bound, declared = [], []
+    for name in _QT_CORE_MODULES:
+        module = sys.modules.get(name)
+        for attr, kinds in (
+            ("SignalInstance", bound),
+            ("pyqtBoundSignal", bound),
+            ("Signal", declared),
+            ("pyqtSignal", declared),
+        ):
+            kind = getattr(module, attr, None)
+            if isinstance(kind, type):
+                kinds.append(kind)
+    return tuple(bound), tuple(declared)
+
+
+def _state_dict(obj):
+    """__dict__ de obj sans les signaux liés que PySide6 y met en cache [API-30].
+
+    Trié : l'ordre des attributs n'est pas une différence (le json les trie).
+    Un signal rangé par le code sous un nom qui n'est pas celui d'un signal
+    de la classe reste comparé."""
+    bound, declared = _signal_types()
+    cls = type(obj)
+    return {
+        key: value
+        for key, value in sorted(obj.__dict__.items(), key=lambda item: str(item[0]))
+        if not (
+            isinstance(value, bound) and isinstance(getattr(cls, key, None), declared)
+        )
+    }
+
+
+_ABSENT = object()
+
+
+def _slots_state(obj):
+    """valeur de chaque slot de obj ; _ABSENT s'il n'est pas rempli."""
+    state = {}
+    for cls in type(obj).__mro__:
+        slots = cls.__dict__.get("__slots__", ())
+        for slot in (slots,) if isinstance(slots, str) else slots:
+            if slot in ("__dict__", "__weakref__"):
+                continue
+            if slot.startswith("__") and not slot.endswith("__"):
+                slot = "_" + cls.__name__.lstrip("_") + slot
+            state[cls, slot] = getattr(obj, slot, _ABSENT)
+    return state
+
+
+def _hashable_key(value):
+    """clé d'un élément haché : son type compte (1 et True), nan est égal à nan."""
+    if isinstance(value, float) and value != value:
+        return type(value), "nan"
+    if isinstance(value, tuple):
+        return type(value), tuple(map(_hashable_key, value))
+    if isinstance(value, frozenset):
+        return type(value), frozenset(map(_hashable_key, value))
+    return type(value), value
+
+
+def _c_reduced(obj):
+    """arguments et état rendus par le __reduce__ écrit en C de obj, ou None.
+
+    C'est là que se voit ce qu'un type C ne montre pas autrement : arguments
+    d'une exception ou d'un partial, maxlen d'un deque, fabrique d'un
+    defaultdict, octets d'un scalaire numpy."""
+    cls = type(obj)
+    if cls.__reduce_ex__ is not object.__reduce_ex__:
+        method = cls.__reduce_ex__
+    else:
+        method = cls.__reduce__
+        if method is object.__reduce__:
+            return None
+    if isinstance(method, types.FunctionType):
+        return None
+    try:
+        reduced = obj.__reduce_ex__(4)
+    except Exception:  # pas sérialisable (TypeError, ValueError de ctypes...)
+        return None
+    if not isinstance(reduced, tuple):
+        return None
+    state = reduced[2] if len(reduced) > 2 else None
+    if isinstance(state, dict):
+        # les attributs sont comparés avec __dict__ ; le reste ne se voit
+        # qu'ici (name d'une AttributeError)
+        attributes = getattr(obj, "__dict__", ())
+        state = {k: v for k, v in state.items() if k not in attributes}
+    return reduced[1], state
+
+
+def _c_equal(a, b):
+    """== du premier type C de la classe ; None si aucun n'en a.
+
+    Un == écrit en python est ignoré : c'est l'état qui est comparé."""
+    for cls in type(a).__mro__[:-1]:
+        method = cls.__dict__.get("__eq__")
+        if method is not None and not isinstance(method, types.FunctionType):
+            return method(a, b) is True
+    return None
+
+
+def _difference(a, b, seen):
+    """None si a et b sont égaux, sinon le premier couple qui diffère."""
+    if a is b:
+        return None
+    cls = type(a)
+    if cls is not type(b):
+        return cls, type(b)
+    if isinstance(a, (type, types.FunctionType, types.ModuleType)):
+        return a, b  # comparés par identité
+    pair = (id(a), id(b))
+    if pair in seen:  # cycle, ou déjà comparés
+        return None
+    seen[pair] = a, b  # tenus : leurs id ne peuvent pas resservir
+    different = None
     if use_numpy and isinstance(a, numpy.ndarray):
         if a.dtype != b.dtype:
-            if return_reason:
-                return False, a.dtype, b.dtype
-            return False
-
+            return a.dtype, b.dtype
         if a.shape != b.shape:
-            if return_reason:
-                return False, a.shape, b.shape
-            return False
+            return a.shape, b.shape
+        a_array, b_array = numpy.asarray(a), numpy.asarray(b)
+        if a.dtype.kind in "OV":
+            different = _difference(
+                a_array.ravel().tolist(), b_array.ravel().tolist(), seen
+            )
+        elif not numpy.array_equal(
+            a_array, b_array, equal_nan=a.dtype.kind in "fcmM"
+        ):
+            return a, b
+    elif isinstance(a, (set, frozenset)):
+        if collections.Counter(map(_hashable_key, a)) != collections.Counter(
+            map(_hashable_key, b)
+        ):
+            return a, b
+    elif isinstance(a, PurePath):  # ses slots sont des caches
+        return None if a == b else (a, b)
+    else:
+        reduced = _c_reduced(a)
+        if reduced is not None:
+            different = _difference(reduced, _c_reduced(b), seen)
+        if different is not None:
+            return different
+        if isinstance(a, (list, tuple, collections.deque)):
+            if len(a) != len(b):
+                return a, b
+            for a_elt, b_elt in zip(a, b):
+                different = _difference(a_elt, b_elt, seen)
+                if different is not None:
+                    return different
+        elif isinstance(a, dict):
+            if list(map(_hashable_key, a)) != list(map(_hashable_key, b)):
+                return a.keys(), b.keys()
+            for a_elt, b_elt in zip(a.values(), b.values()):
+                different = _difference(a_elt, b_elt, seen)
+                if different is not None:
+                    return different
+        elif reduced is None:
+            if isinstance(a, complex):
+                different = _difference((a.real, a.imag), (b.real, b.imag), seen)
+            elif not (isinstance(a, float) and a != a and b != b):
+                equal = _c_equal(a, b)
+                if equal is None:
+                    # rien de visible : égaux seulement si la classe est en python
+                    equal = (
+                        cls is object
+                        or hasattr(a, "__dict__")
+                        or hasattr(cls, "__slots__")
+                    )
+                if not equal:
+                    return a, b
+    slots = _slots_state(a)
+    if different is None and slots:
+        different = _difference(slots, _slots_state(b), seen)
+    if different is None and hasattr(a, "__dict__"):
+        different = _difference(_state_dict(a), _state_dict(b), seen)
+    return different
 
-        a_nan_indexs = numpy.isnan(a)
-        b_nan_indexs = numpy.isnan(a)
-        if not numpy.array_equal(a_nan_indexs, b_nan_indexs):
-            if return_reason:
-                return False, None, None
-            return False
-        not_nan_indexs = ~a_nan_indexs
-        if not numpy.array_equal(a[not_nan_indexs], b[not_nan_indexs]):
-            if return_reason:
-                return False, None, None
-            return False
-        if return_reason:
-            return True, None, None
-        return True
-    if isinstance(a, (set, frozenset)):
-        a = {e if e == e else math.nan for e in a}  # remplace les nan par des math.nan pour permetre comparaison
-        b = {e if e == e else math.nan for e in b}  # remplace les nan par des math.nan pour permetre comparaison
-    if isinstance(a, (list, tuple)):
-        for a_elt, b_elt in zip(a, b):
-            if not deepCompare(a_elt, b_elt):
-                if return_reason:
-                    return False, a_elt, b_elt
-                return False
-        if isinstance(a, tuple):
-            if return_reason:
-                return True, None, None
-            return True
-        checked = True
-        # else:
-        #    if return_reason:
-        #        return True, None, None
-        #    return True
-    if isinstance(a, float) and isnan(a) and isnan(b):
-        if return_reason:
-            return True, None, None
-        return True
-    if hasattr(a, "__slots__"):
-        for base_classe in a.__class__.__mro__[:-1]:  # on ne prend pas le dernier qui est toujours (?) object
-            for slot in getattr(
-                base_classe, "__slots__", ()
-            ):  # on utilise pas directement base_classe.__slots__  car une classe de base n'a pas forcement redefinit __slots__
-                if hasattr(a, slot):
-                    if hasattr(b, slot):
-                        if getattr(a, slot) != getattr(b, slot):
-                            if return_reason:
-                                return False, getattr(a, slot), getattr(b, slot)
-                            return False
-                    else:
-                        if return_reason:
-                            return False, getattr(a, slot), None
-                        return False
-                elif hasattr(b, slot):
-                    if return_reason:
-                        return False, None, getattr(b, slot)
-                    return False
-        if hasattr(a, "__dict__"):
-            if a.__dict__ != b.__dict__:
-                if return_reason:
-                    return False, a.__dict__, b.__dict__
-                return False
-            # else:
-            #    if return_reason:
-            #        return True, None, None
-            #    return True
-        # else:
-        #    if return_reason:
-        #        return True, None, None
-        #    return True
-        checked = True
-    elif hasattr(a, "__dict__"):
-        if return_reason:
-            return deepCompare(a.__dict__, b.__dict__, return_reason=True)
-        return deepCompare(a.__dict__, b.__dict__)
-        # if a.__dict__ != b.__dict__:
-        #    if return_reason:
-        #        return False, a.__dict__, b.__dict__
-        #    return False
-        # else:
-        #    if return_reason:
-        #        return True, None, None
-        #    return True
-        checked = True
-    if isinstance(a, dict):
-        if list(a.keys()) != list(b.keys()):
-            if return_reason:
-                return False, a.keys(), b.keys()
-            return False
-        for key, value in a.items():
-            if return_reason:
-                same, raisonleft, raisonright = deepCompare(value, b[key], return_reason=True)
-                if not same:
-                    return False, a.keys(), b.keys()
-            else:
-                if not deepCompare(value, b[key]):
-                    return False
-        # if return_reason:
-        #    return True, None, None
-        # return True
-        checked = True
 
-    if not checked and a != b:
-        if return_reason:
-            return False, None, None
-        return False
+def deepCompare(a, b, return_reason=False):
+    """Compare a et b en profondeur : type, contenu, __slots__ et __dict__.
 
+    nan est égal à nan. ⚠ L'état C++ d'un QObject (texte, géométrie...) n'est
+    pas vu : deux widgets qui ne diffèrent que par lui sont jugés égaux. De
+    même pour tout type C sans == ni __reduce__ en C (random.Random).
+
+    Avec return_reason=True, rend (égal, raison_a, raison_b)."""
+    different = _difference(a, b, {})
     if return_reason:
-        return True, None, None
-    return True
+        return (different is None, *(different or (None, None)))
+    return different is None
 
 
 def hasMethod(obj, method):

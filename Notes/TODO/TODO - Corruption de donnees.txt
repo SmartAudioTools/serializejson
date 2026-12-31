@@ -225,9 +225,33 @@ urgence avec les items par ordre décroissant d'urgence ».
     Trouvé par le Superviseur, exécuté : l'état est écrit en un seul dict fusionné, là où pickle donne à
     __setstate__ un tuple (dict ou None, dict des slots). Un __setstate__ écrit pour pickle échoue à la relecture.
 
-[A FAIRE - 31/12/2026] Objet partagé écrit d'abord dans un état que __setstate__ consomme : document illisible [DAT-44]
+[FAIT W13 - 31/12/2026] Objet partagé écrit d'abord dans un état que __setstate__ consomme : document illisible [DAT-44]
+    Voir Notes/DONE/2026-12-31 - Renvois vers un etat consomme.md.
     Trouvé par le relecteur de W13, exécuté (3.13, 3acb4d9), préexistant, les deux modes de réhydratation :
     G.__getstate__ rend (self.a,) et G.__setstate__ la range ; loads(dumps([G(x), x])) lève
     AttributeError "'G' object has no attribute '__state__'" (écrit "$ref": "root[0].__state__...").
     Même échec quand l'état est un dict dont __setstate__ ne garde pas les clés. [x, G(x)] marche.
     Piste : à la lecture, garder l'état remis à __setstate__ et y suivre ces chemins ; format inchangé.
+
+[FAIT W13 - 31/12/2026] Renvoi à travers un attribut dont le nom contient « . » ou « [ » : document illisible [DAT-45]
+    Voir Notes/DONE/2026-12-31 - Renvois vers un etat consomme.md.
+    Trouvé par W13 en testant DAT-44, exécuté (3.13, fa311f5), préexistant : setattr(o, "a.b", [x]) puis
+    loads(dumps([o, x])) lève AttributeError "'X' object has no attribute 'a'" (écrit "$ref": "root[0].a.b[0]").
+    Même échec avec "a[0]" et "é.". De tels noms ne viennent que de setattr, de vars(o) ou d'un __getstate__.
+    Piste : à la LECTURE seule, essayer les noms de plus en plus longs que l'objet porte ; format inchangé.
+
+[A FAIRE - 31/12/2026] Dict rendu par __getstate__ et tenu aussi ailleurs : partage perdu à la relecture [DAT-46]
+    Trouvé par le Superviseur (sup30/sonde.py), cause lue par W13, exécuté (3.13), préexistant, TOUTES les voies de lecture :
+    d = {"z": 3} ; S.__getstate__ rend d lui-même ; dumps([S(d), d]) écrit [{"__class__":"S","z":3},{"z":3}] : l'état est mis
+    à plat dans l'enveloppe et d écrit deux fois. pickle garde le partage. 21 documents tirés au hasard sur 573.
+    Le document ne dit pas que c'était le même dict : corriger demande un changement de FORMAT, décision de Baptiste.
+
+[A FAIRE - 31/12/2026] __setstate__ qui modifie sur place un conteneur imbriqué de son état : renvois faux [DAT-47]
+    Trouvé par le relecteur de W13, exécuté (3.13), préexistant (fa311f5) : la copie de l'état gardée pour les renvois [DAT-44]
+    n'est que de surface. e["w"].reverse() sur [R(w=[a, b]), a, b] rend a et b échangés, EN SILENCE ;
+    e["w"].pop(0) lève IndexError, e["w"].pop("k") KeyError. pickle relit les trois.
+    Piste : copier aussi les list et dict imbriqués ; mesurer d'abord le coût sur les flux d'objets à __setstate__.
+
+[A FAIRE - 31/12/2026] Propriété du même nom que l'état écrit, qui rend une copie : partage perdu [DAT-48]
+    Trouvé par le relecteur de W13, exécuté (3.13), préexistant (fa311f5) : l'état écrit self._w sous « w », et la propriété w
+    rend list(self._w) ; loads(dumps([o, o._w, u])) donne r[0]._w is not r[1]. pickle garde le partage.

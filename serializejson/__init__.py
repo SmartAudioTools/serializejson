@@ -4115,17 +4115,20 @@ class Decoder(rapidjson.Decoder):
                 self, self.file_iter, chunk_size=self.chunk_size,
                 ref_rang=self._ref_rang
             )
-        except rapidjson.JSONDecodeError as error:
-            defaut = self.file_iter.termine()
-            if defaut:
-                raise rapidjson.JSONDecodeError(
-                    defaut % self._ref_rang if self._ref_rang >= 0
-                    else defaut) from None
-            if error.args[0].endswith("The document is empty."):
-                raise StopIteration
-            else:
-                raise
         except BaseException as error:
+            if (isinstance(error, rapidjson.JSONDecodeError)
+                    and error.__traceback__.tb_next is None):
+                # levée par l'analyseur, en C : c'est le fichier. Une trame
+                # python dessous : un constructeur qui lit lui-même du json,
+                # donc une erreur de l'élément, comme les autres [API-28]
+                defaut = self.file_iter.termine()
+                if defaut:
+                    raise rapidjson.JSONDecodeError(
+                        defaut % self._ref_rang if self._ref_rang >= 0
+                        else defaut) from None
+                if error.args[0].endswith("The document is empty."):
+                    raise StopIteration
+                raise
             # classe non autorisée, constructeur en erreur... : finir de lire
             # ce maillon, l'appelant qui ravale l'erreur reprend au suivant.
             # Avant, l'itération s'arrêtait là, sans un mot [API-19]

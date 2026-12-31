@@ -143,7 +143,26 @@ urgence avec les items par ordre décroissant d'urgence ».
     Trouvé à la relecture du lot D (31/12/2026), exécuté, déjà présent avant ce lot. La liste est bien réparée, mais
     l'append suivant lève io.UnsupportedOperation: read (_open_for_append). En "a+b", tout est correct.
 
-[A FAIRE - 31/12/2026] Itération : une JSONDecodeError levée par un constructeur est prise pour un défaut du fichier [API-28]
+[FAIT W13 - 31/12/2026] Itération : une JSONDecodeError levée par un constructeur est prise pour un défaut du fichier [API-28]
+    Voir Notes/DONE/2026-12-31 - Renvois vers un etat consomme.md.
     Trouvé par le Superviseur, exécuté (3.13), préexistant (même résultat sur 3acb4d9), reste d'API-19 : un constructeur
     qui lève lui-même rapidjson.JSONDecodeError (son __init__ appelle loads("{")) donne « malformed json list
     (element 1) », puis StopIteration : les éléments suivants sont perdus.
+
+[FAIT W13 - 31/12/2026] deepCompare rend « égal » à tort : des tests peuvent être verts à tort [API-29]
+    Voir Notes/DONE/2026-12-31 - deepCompare et valeurs PyQt6.md.
+    serializejson/_smartframework/tools/objects.py. Reproduit par le Superviseur (3.13) : deepCompare([1],[1,2]),
+    ((1,),(1,2)) et (array([nan]), array([1.])) rendent True (l.42 : numpy.isnan(a) au lieu de b ; zip sans
+    contrôle de longueur). Une fois corrigé, relancer tests/test_serialize_vs_pickle.py et statuer chaque échec.
+
+[FAIT W13 - 31/12/2026] deepCompare : deux QWidget neufs jugés différents sous PySide6 [API-30]
+    Voir Notes/DONE/2026-12-31 - deepCompare et valeurs PyQt6.md.
+    Des SignalInstance gardées dans __dict__ sont comparées par identité. Signalé par W325 SmartFramework, non
+    reproduit ici. Référence : SmartFramework rév. 577, _signal_types et _state_dict (tools/objects.py),
+    test dans tests/test_deepCompare.py.
+
+[FAIT W13 - 31/12/2026] PyQt6 : dumps(QtCore.QPoint(1,2)) lève AttributeError [API-31]
+    Voir Notes/DONE/2026-12-31 - deepCompare et valeurs PyQt6.md.
+    « _unpickle_type.__module__ is None » (class_str_from_class, tools.py:801). Reproduit par le Superviseur :
+    QPoint.__reduce__()[0].__module__ vaut None. Le nom écrit doit être relisible et passer par
+    authorized_classes, sans élargir ce qui est autorisé.

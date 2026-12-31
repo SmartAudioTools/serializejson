@@ -163,6 +163,21 @@ Unreleased
 * fix: ``os.fork()`` called by a ``__reduce__`` during ``append`` or ``dump``
   crashed the child process. The child now gets a ``RuntimeError`` and leaves
   the file to its parent
+* fix: an object shared with the state that a ``__setstate__`` consumes, and
+  written there first, is found again when the document is read: ``loads`` of
+  ``[g, x]`` raised ``AttributeError`` when ``g.__setstate__`` keeps ``x``
+  under another name than the one it was written under. Documents already
+  written become readable, the format does not change
+* fix: while iterating over a file, a ``JSONDecodeError`` raised by the
+  constructor of an element (which itself reads some json) is raised for that
+  element and the iteration can go on; it was reported as a malformed file, and
+  the following elements were lost
+* fix: an object reached through an attribute whose name contains ``.`` or
+  ``[`` (set by ``setattr``, ``vars`` or a ``__getstate__``) is found again
+  when the document is read, instead of raising ``AttributeError``. The format
+  does not change
+* fix: ``dumps`` of PyQt6 and PyQt5 values (``QPoint``, ``QSize``, ``QColor``...)
+  raised ``AttributeError``
 
 Version 0.4.0
 -------------

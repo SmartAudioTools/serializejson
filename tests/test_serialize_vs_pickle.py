@@ -371,6 +371,10 @@ def test_serialize_vs_pickle(tmp_path):
                                         str(loaded_diff_pickle),
                                     )
                                 )
+                                if serializerName.startswith("serializejson"):
+                                    raise Exception(
+                                        "%s: not the same as unpickled" % value.__class__.__name__
+                                    )
 
                             if pickle_dump_logs != dump_logs:
                                 print(
