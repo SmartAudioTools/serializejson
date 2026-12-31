@@ -438,6 +438,7 @@ static PyObject* decode_cle_name = nullptr;
 static PyObject* construct_name = nullptr;            // "construct"
 static PyObject* live_root_name = nullptr;            // "_live_root"
 static PyObject* reconcile_name = nullptr;            // "_reconcile"
+static PyObject* adoptes_name = nullptr;              // "_adoptes"
 static PyObject* updatables_name = nullptr;           // "updatableClassStrs"
 static PyObject* already_serialized_name = nullptr;
 static PyObject* keep_alive_name = nullptr;
@@ -1178,6 +1179,19 @@ sj_write_scalar_inline(WriterT* writer, PyObject* item)
         }
     }
     return false;
+}
+
+
+// {"__class__": "dict", "[1,2]": ...} rendu par default() : ses clés sont
+// celles d'un dict, à écrire ['[1,2]'] ; « .[1,2] » ne se relit pas [DAT-38]
+static inline bool
+sj_enveloppe_de_dict(PyObject* objet)
+{
+    if (!PyDict_CheckExact(objet))
+        return false;
+    PyObject* nom = PyDict_GetItem(objet, class_key_name);
+    return nom != nullptr && PyUnicode_CheckExact(nom)
+        && PyUnicode_CompareWithASCIIString(nom, "dict") == 0;
 }
 
 
@@ -2315,6 +2329,10 @@ struct PyHandler {
     // Decoder._reconcile : l'homologue vivant trouvé en C, avec arguments,
     // n'est adopté que si ses arguments se réconcilient avec ceux du json
     PyObject* decoderReconcile = nullptr;
+    // Decoder._adoptes : {id: vivant déjà adopté dans cette lecture}. Un
+    // vivant qui servait à deux places n'en prend qu'une : le document y a
+    // écrit deux objets [DAT-40]
+    PyObject* decoderAdoptes = nullptr;
     bool rehydrateEnC = true;               // faux si updatables_classes restreint l'adoption
     // plans de classe par TYPE construit (empruntés à decodePlans) : l'état
     // d'une instance déjà rangée dans __class__ s'applique en C
@@ -2517,6 +2535,15 @@ struct PyHandler {
         Py_CLEAR(decoderConstruct);
         Py_CLEAR(liveRoot);
         Py_CLEAR(decoderReconcile);
+        if (decoderAdoptes != nullptr) {
+            // l'erreur éventuelle de la lecture reste posée
+            PyObject *t, *v, *tb;
+            PyErr_Fetch(&t, &v, &tb);
+            if (PyObject_SetAttr(decoderObject, adoptes_name, Py_None) < 0)
+                PyErr_Clear();
+            PyErr_Restore(t, v, tb);
+            Py_CLEAR(decoderAdoptes);
+        }
         Py_CLEAR(refPathCache);
         Py_CLEAR(cleExotiqueCache);
         Py_CLEAR(sharedKeys);
@@ -3136,19 +3163,6 @@ struct PyHandler {
         return resolu;
     }
 
-    // mise à jour : start_object a empilé ce dict dans `ancestors`, et un
-    // $ref résolu ici ne passe pas par end_object, qui le dépile [DAT-30]
-    bool AncetreFerme() {
-        if (!miseAJour)
-            return true;
-        PyObject* ancetres = PyObject_GetAttrString(decodeur, "ancestors");
-        PyObject* depile = ancetres == nullptr ? nullptr
-            : PyObject_CallMethod(ancetres, "pop", nullptr);
-        Py_XDECREF(ancetres);
-        Py_XDECREF(depile);
-        return depile != nullptr;
-    }
-
     // cible d'un $ref résolu (réf possédée par l'appelant) : faux si elle est
     // encore à l'état d'enveloppe — sauf, en réhydratation, quand son objet
     // est déjà construit et rangé dans "__class__" : il prend sa place
@@ -3241,7 +3255,8 @@ struct PyHandler {
     // python). La chaîne peut traverser les ARGUMENTS d'une enveloppe pas
     // encore construite : un objet donné au constructeur d'un parent
     // (l'enfant Qt anonyme est écrit en plein dans le __init__ de son
-    // premier enfant nommé). Le pas est alors un couple (slot, classe) —
+    // premier enfant nommé). Le pas est alors une liste [slot, classe]
+    // (un tuple serait confondu avec une clé de dict) —
     // l'homologue vivant du parent doit être de cette classe exacte (s'il
     // est adopté, ses arguments réconciliés sont ceux du json) et le pas suivant
     // lit l'argument par son accesseur (parent()). Rend une liste NEUVE, ou
@@ -3321,9 +3336,19 @@ struct PyHandler {
                 cle = KeyString(ctx.key, ctx.keyLength);
                 if (cle != nullptr && SjEnveloppeTraversee(ctx, &classeX)) {
                     // pas (slot, classe) : voir l'en-tête
-                    PyObject* couple = PyTuple_Pack(2, cle, classeX);
-                    Py_DECREF(cle);
-                    cle = couple;
+                    // argument unique écrit déballé : rien ne dit sous quel
+                    // nom le vivant le garde, on tomberait sur le parent
+                    // lui-même [DAT-40]
+                    PyObject* couple = i + 1 == niveau ? nullptr
+                        : PyList_New(2);
+                    if (couple == nullptr) {
+                        Py_CLEAR(cle);
+                    } else {
+                        PyList_SET_ITEM(couple, 0, cle);
+                        Py_INCREF(classeX);
+                        PyList_SET_ITEM(couple, 1, classeX);
+                        cle = couple;
+                    }
                 }
             }
             if (cle == nullptr) {
@@ -3381,8 +3406,8 @@ struct PyHandler {
         for (Py_ssize_t i = 0; i < n && courant != nullptr; i++) {
             PyObject* cle = PyList_GET_ITEM(cles, i);
             PyObject* suivant;
-            if (PyTuple_CheckExact(cle)) {
-                PyObject* plan = SjPlan(PyTuple_GET_ITEM(cle, 1));
+            if (PyList_CheckExact(cle)) {
+                PyObject* plan = SjPlan(PyList_GET_ITEM(cle, 1));
                 PyTypeObject* clsX = nullptr;
                 if (plan != nullptr && plan != Py_None)
                     clsX = PyType_Check(plan)
@@ -3441,6 +3466,24 @@ struct PyHandler {
             || ((PyList_CheckExact(args) || PyTuple_CheckExact(args))
                 && PySequence_Fast_GET_SIZE(args) == 0)
             || (PyDict_CheckExact(args) && PyDict_GET_SIZE(args) == 0);
+    }
+
+    // `*inst` gardé si ses arguments conviennent (Decoder._reconcile), sinon
+    // relâché et mis à nullptr. Faux = erreur posée, `*inst` relâché
+    bool SjReconcilie(PyObject** inst, PyObject* args, int slot) {
+        if (SjSansArgs(args))
+            return true;
+        if (decoderReconcile == nullptr) {
+            Py_CLEAR(*inst);
+            return true;
+        }
+        PyObject* ok = PyObject_CallFunction(
+            decoderReconcile, "OOi", *inst, args, slot);
+        int vrai = ok == nullptr ? -1 : PyObject_IsTrue(ok);
+        Py_XDECREF(ok);
+        if (vrai != 1)
+            Py_CLEAR(*inst);
+        return vrai >= 0;
     }
 
     // construction par le plan de classe, mêmes formes que instance() :
@@ -3504,6 +3547,32 @@ struct PyHandler {
         return n < 0 ? -1 : n != 0;
     }
 
+    // registre des vivants adoptés, créé à la première recherche et partagé
+    // avec Decoder._construct. Faux = erreur posée
+    bool SjAdoptes() {
+        if (decoderAdoptes == nullptr) {
+            decoderAdoptes = PyDict_New();
+            if (decoderAdoptes == nullptr
+                || PyObject_SetAttr(decoderObject, adoptes_name,
+                                    decoderAdoptes) < 0) {
+                Py_CLEAR(decoderAdoptes);
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // -1 = erreur, 1 = `inst` avait déjà servi, 0 = non ; `inscrit` l'ajoute
+    int SjDejaAdopte(PyObject* inst, bool inscrit) {
+        PyObject* id = PyLong_FromVoidPtr(inst);
+        if (id == nullptr)
+            return -1;
+        int deja = inscrit ? PyDict_SetItem(decoderAdoptes, id, inst)
+                           : PyDict_Contains(decoderAdoptes, id);
+        Py_DECREF(id);
+        return deja;
+    }
+
     // l'objet de l'enveloppe au niveau `niveau` : son homologue vivant adopté
     // (même type exact, trouvé par la chaîne des clés depuis l'ancêtre
     // construit ou la racine vivante), sinon construit. NOUVELLE réf ;
@@ -3533,6 +3602,10 @@ struct PyHandler {
         PyObject* ancetre;
         bool tilde;
         PyObject* cles = SjChaine(niveau, insere, &ancetre, &tilde);
+        if (cles != nullptr && !SjAdoptes()) {
+            Py_DECREF(cles);
+            return nullptr;
+        }
         if (plan == Py_None || tilde || !rehydrateEnC) {
             // voie python : classe sans plan (constructors, non autorisée,
             // setters...), lecteur virtuel '~', ou updatables_classes
@@ -3552,14 +3625,17 @@ struct PyHandler {
         PyObject* inst = nullptr;
         if (cles != nullptr) {
             if (ancetre == nullptr && PyList_GET_SIZE(cles) == 0) {
-                // la racine : l'objet obj= est adopté tel quel
+                // la racine : l'objet obj= est adopté, _reconcile lui
+                // applique les arguments du document s'ils diffèrent
                 inst = liveRoot;
                 Py_XINCREF(inst);
                 int plein = inst == nullptr || Py_TYPE(inst) != cls
                     ? 0 : SjConteneurPlein(inst);
                 if (plein != 0)
                     Py_CLEAR(inst);
-                if (plein < 0) {
+                if (plein < 0
+                    || (inst != nullptr && Py_TYPE(inst) == cls
+                        && !SjReconcilie(&inst, args, slot))) {
                     Py_DECREF(cles);
                     return nullptr;
                 }
@@ -3573,6 +3649,8 @@ struct PyHandler {
                     }
                     int plein = inst == nullptr || Py_TYPE(inst) != cls
                         ? 0 : SjConteneurPlein(inst);
+                    if (plein == 0 && inst != nullptr && Py_TYPE(inst) == cls)
+                        plein = SjDejaAdopte(inst, false);
                     if (plein < 0) {
                         Py_DECREF(inst);
                         Py_DECREF(cles);
@@ -3580,27 +3658,18 @@ struct PyHandler {
                     }
                     if (inst != nullptr && (plein || Py_TYPE(inst) != cls))
                         Py_CLEAR(inst);
-                    else if (inst != nullptr && !SjSansArgs(args)) {
-                        if (decoderReconcile == nullptr) {
-                            Py_CLEAR(inst);
-                        } else {
-                            PyObject* ok = PyObject_CallFunction(
-                                decoderReconcile, "OOi", inst, args, slot);
-                            if (ok == nullptr) {
-                                Py_DECREF(inst);
-                                Py_DECREF(cles);
-                                return nullptr;
-                            }
-                            int vrai = PyObject_IsTrue(ok);
-                            Py_DECREF(ok);
-                            if (vrai != 1)
-                                Py_CLEAR(inst);
-                            PyErr_Clear();
-                        }
+                    else if (inst != nullptr
+                             && !SjReconcilie(&inst, args, slot)) {
+                        Py_DECREF(cles);
+                        return nullptr;
                     }
                 }
             }
             Py_DECREF(cles);
+            if (inst != nullptr && SjDejaAdopte(inst, true) < 0) {
+                Py_DECREF(inst);
+                return nullptr;
+            }
         }
         if (inst == nullptr) {
             inst = SjInstancie(cls, args, slot);
@@ -4748,8 +4817,6 @@ struct PyHandler {
         // ----- $ref résolu au vol (raccourci de String) : le dict est resté
         // vide, il est jeté et la cible prend sa place chez le parent
         if (refResolu != nullptr) {
-            if (!AncetreFerme())
-                return false;
             Py_DECREF(mapping);
             return ReplaceInParent(refResolu);
         }
@@ -5125,10 +5192,6 @@ struct PyHandler {
             Py_DECREF(mapping);
             if (replacement == nullptr)
                 return false;
-        }
-        else if (!AncetreFerme()) {
-            Py_DECREF(replacement);
-            return false;
         }
 
         if (argsEnCours != nullptr && !GardeArgs(replacement)) {
@@ -7443,9 +7506,11 @@ dumps_internal(
     // consomme le marqueur "dict d'attributs" posé par la branche defaultFn :
     // il ne concerne que la valeur immédiatement recursée après default()
     bool attrsDict = false;
+    bool clesDeDict = false;
     if (pathTracker) {
         attrsDict = pathTracker->next_dict_is_attrs;
         pathTracker->next_dict_is_attrs = false;
+        clesDeDict = attrsDict && sj_enveloppe_de_dict(object);
     } else {
         // dumps SANS pathTracker (encodage des clés complexes, API brute) :
         // même marqueur one-shot, porté par un drapeau de module sous GIL —
@@ -7533,7 +7598,8 @@ dumps_internal(
 #define PATH_PUSH_KEY(s, l)                                             \
     if (pathTracker) {                                                  \
         pathTracker->segments.push_back(                                \
-            {attrsDict ? PathSegment::ATTR : PathSegment::KEY,          \
+            {attrsDict && !clesDeDict ? PathSegment::ATTR               \
+                                      : PathSegment::KEY,               \
              s, (size_t) (l), 0});                                      \
         pathTracker->registered.push_back(-1);                          \
     }
@@ -9661,12 +9727,12 @@ dumps_internal(
                                     PySequence_Fast_GET_ITEM(args, 0);
                                 bool keep_list = PyTuple_CheckExact(first)
                                     || PyList_CheckExact(first)
+                                    // déballé, un dict passerait pour des
+                                    // arguments nommés [DAT-39]
+                                    || PyDict_CheckExact(first)
                                     || (numpy_keeps_list
                                         && strcmp(Py_TYPE(first)->tp_name,
                                                   "numpy.ndarray") == 0);
-                                if (!keep_list && PyDict_CheckExact(first))
-                                    keep_list = PyDict_GetItem(
-                                        first, class_key_name) == nullptr;
                                 if (!keep_list)
                                     single = first;
                                 else
@@ -11616,8 +11682,11 @@ do_fd_encode(PyObject* value, int fd, size_t chunkSize, bool bloquant,
             // suivant ne pourrait pas l'écraser (tube, O_APPEND) : il dort
             // alors dans le tampon jusqu'au suivant ou à la fermeture
             if (result != nullptr && app->finLen) {
-                os.RawValue(app->fin, (size_t) app->finLen);
-                if (ecrivain->reculable()) {
+                // O_APPEND : l'élément part, le crochet reste [API-26]
+                const bool avec = ecrivain->reculable();
+                if (avec)
+                    os.RawValue(app->fin, (size_t) app->finLen);
+                {
                     // compté ici seulement : plus tôt, le code python de
                     // l'élément (__reduce__, ramassage) qui attendrait les
                     // écritures attendrait son propre maillon
@@ -11628,6 +11697,8 @@ do_fd_encode(PyObject* value, int fd, size_t chunkSize, bool bloquant,
                     ecrivain->finitMaillon();
                     enCours = false;
                 }
+                if (!avec)
+                    os.RawValue(app->fin, (size_t) app->finLen);
             }
         }
         if (indexOu != nullptr && result != nullptr) {
@@ -11662,8 +11733,10 @@ do_fd_encode(PyObject* value, int fd, size_t chunkSize, bool bloquant,
     }
     if (rateCpp && !PyErr_Occurred())
         PyErr_NoMemory();
-    if (enCours)
+    if (enCours) {
+        ecrivain->marqueDernier(false);   // sinon décompté deux fois [FIL-20]
         WriterThread::poseMaillon();
+    }
     if (persistant) {
         // l'écrivain et son tampon restent en place pour le maillon suivant ;
         // c'est la fermeture de la liste qui les vide et les détruit
@@ -13809,6 +13882,7 @@ module_exec(PyObject* m)
     construct_name = PyUnicode_InternFromString("construct");
     live_root_name = PyUnicode_InternFromString("_live_root");
     reconcile_name = PyUnicode_InternFromString("_reconcile");
+    adoptes_name = PyUnicode_InternFromString("_adoptes");
     updatables_name = PyUnicode_InternFromString("updatableClassStrs");
     already_serialized_name = PyUnicode_InternFromString("_already_serialized");
     keep_alive_name =
@@ -13849,6 +13923,7 @@ module_exec(PyObject* m)
         || construct_name == nullptr
         || live_root_name == nullptr
         || reconcile_name == nullptr
+        || adoptes_name == nullptr
         || updatables_name == nullptr
         || already_serialized_name == nullptr
         || keep_alive_name == nullptr

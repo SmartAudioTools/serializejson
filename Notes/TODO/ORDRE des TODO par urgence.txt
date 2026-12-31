@@ -26,19 +26,13 @@ fausse > défaut atteint par l'API usuelle > robustesse rare > outillage > propr
 5. Filet avant toute publication
    PUB-2   tests de non-régression des bloquants
 6. Données fausses dans des cas moins courants
-   DAT-35  dérivé de dict qui est son propre __dict__ : illisible
-   DAT-36  mise à jour : dérivé partagé illisible, attribut "__new__" en trop
-   DAT-37  mise à jour : dérivé de Counter relu vide, en silence
-   DAT-40  obj= : argument imbriqué de même classe faux en silence, objet partagé dédoublé
-   DAT-38  dict à clé tuple et clé "__init__" : document illisible
-   DAT-39  argument unique dict à clé "__class__" : document illisible
    DAT-26  renvoi brut laissé en silence dans un tuple
    DAT-27  encoder(obj, fp=flux) et fork pendant un append
+   DAT-42  obj= d'une autre classe que le document rendu tel quel (décidé : lever une erreur)
    API-19  itération : arrêt après une erreur de lecture d'un élément
    API-21  itération abandonnée : fil et fichier ouverts jusqu'au gc suivant
+   API-27  Encoder.append en "ab" : échoue après une erreur de sérialisation
    API-22  load(Path, iterator=True) refusé
-   API-26  Encoder.append dans un fichier ouvert en "ab" : rien d'écrit avant close()
-   FIL-20  append : mémoire pleine au dépôt, wait_writes sans fin (lu, jamais vu)
    API-24  itération : séparateurs fautifs tolérés, fichier à BOM refusé
    API-25  mise en page différente entre append et dump (cosmétique)
    DAT-4   numpy ordre d'octets inverse

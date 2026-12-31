@@ -164,11 +164,11 @@ urgence avec les items par ordre décroissant d'urgence ».
     Et (Superviseur) un dérivé écrit VIDE dont __init__ a un argument, vivant non vide : garde ses anciens éléments,
     en silence. Idem pour un dérivé de Counter.
 
-[A FAIRE - 30/12/2026] Dérivé de dict qui est son propre __dict__ (self.__dict__ = self) : illisible [DAT-35]
+[FAIT W13 - 30/12/2026] Dérivé de dict qui est son propre __dict__ (self.__dict__ = self) : illisible [DAT-35]
     Trouvé par le Superviseur, exécuté (3.13), préexistant. « try to restore object to a no dictionary state » ;
     [o, o] : un attribut "$ref" en trop, en silence. pickle réussit.
 
-[A FAIRE - 30/12/2026] Mise à jour (obj=, rehydrate=False) : dérivé partagé, et classe à __getnewargs__ [DAT-36]
+[FAIT W13 - 30/12/2026] Mise à jour (obj=, rehydrate=False) : dérivé partagé, et classe à __getnewargs__ [DAT-36]
     Trouvé par le Superviseur, exécuté (3.13), préexistant. o.c = o.d = D(a=1) : TypeError « unhashable » dans
     _exploreToUpdate (la "__class__" du noeud déjà visité est devenue l'instance). Classe à __getnewargs__ : attribut
     "__new__" en trop, en silence.
@@ -180,22 +180,22 @@ urgence avec les items par ordre décroissant d'urgence ».
        (AttributeError avant le lot DAT-30).
     b) m = M(DQ([4]), 1) ; A().v = [m, m] : M._v[0] reste le dict brut {"__class__": "__main__.DQ", ...} (préexistant).
 
-[A FAIRE - 30/12/2026] Mise à jour (obj=) : dérivé de Counter relu dans un vivant vide, contenu perdu en silence [DAT-37]
+[FAIT W13 - 30/12/2026] Mise à jour (obj=) : dérivé de Counter relu dans un vivant vide, contenu perdu en silence [DAT-37]
     Trouvé à la relecture de DAT-34 (W13), exécuté (3.13), préexistant. class C(Counter) : loads(dumps(C("bc")), obj=C())
     rend C() vide. À la racine : toujours. En attribut : avec rehydrate=False seulement (juste avec rehydrate=True).
 
-[A FAIRE - 30/12/2026] Dict à clé tuple et clé "__init__" ou "__new__" : document illisible si la clé tuple est visée [DAT-38]
+[FAIT W13 - 30/12/2026] Dict à clé tuple et clé "__init__" ou "__new__" : document illisible si la clé tuple est visée [DAT-38]
     Trouvé par W13 (fuzz du lot DAT-30), exécuté (3.13), préexistant. L = [1] ; loads(dumps([{(1,2): L, "__init__": L}])) :
     « root[0].[1,2] is not a valid path in json ». Le chemin est écrit « .[1,2] » au lieu de « ['[1,2]'] », la forme
     écrite sans ces clés et bien relue. Piste : corriger l'écrivain, et accepter « .[ » en lecture pour les documents
     déjà écrits.
 
-[A FAIRE - 30/12/2026] Argument unique qui est un dict ayant une clé "__class__" : relu comme arguments nommés [DAT-39]
+[FAIT W13 - 30/12/2026] Argument unique qui est un dict ayant une clé "__class__" : relu comme arguments nommés [DAT-39]
     Trouvé par W13 (fuzz du lot DAT-30), exécuté (3.13), préexistant. M({"__class__": 3, "a": 1}) avec __reduce__ :
     TypeError (argument inattendu). Le dict est écrit en enveloppe {"__class__":"dict","'__class__'":…}, que la lecture
     prend pour des arguments nommés.
 
-[A FAIRE - 30/12/2026] obj= : objet partagé relu en deux exemplaires, ou argument imbriqué de même classe faux [DAT-40]
+[FAIT W13 - 30/12/2026] obj= : objet partagé relu en deux exemplaires, ou argument imbriqué de même classe faux [DAT-40]
     Trouvé par W13 (relecture et fuzz du lot DAT-30), exécuté (3.13), préexistant, rehydrate=True.
     1) K(K(0)) avec attribut, relu dans une copie de lui-même : K(K(K(0))), en silence, 300 fois sur 300 : le vivant
        est adopté pour l'objet intérieur, puis pour l'extérieur.
@@ -203,3 +203,16 @@ urgence avec les items par ordre décroissant d'urgence ».
        non prouvée : arguments comparés par égalité, l'ancien vivant est gardé.
     Depuis le lot DAT-30, 1 document sur 40000 environ passe de juste à « partage perdu » (Superviseur, exécuté) ;
     document dans serializejson_essais/equipe/w13/dat40_partage_perdu.txt.
+
+[FAIT W13 - 30/12/2026] obj= : argument 0, "", False, None du document ignoré, le vivant garde le sien en silence [DAT-41]
+    Trouvé par W13 pendant DAT-36, exécuté (3.13), préexistant, voie par défaut : loads(dumps(K(0)), obj=<K(3)>)
+    gardait 3. Voir Notes/DONE/2026-12-30 - Relire dans un objet vivant.md.
+
+[A FAIRE - 31/12/2026] obj= d'une autre classe que le document : l'objet passé est rendu, sans erreur [DAT-42]
+    Trouvé par la relecture du lot de W13, exécuté (3.13), préexistant, voie par défaut :
+    loads(dumps(R(1)), obj=[0]) rend [0] ; avec rehydrate=False un R neuf est rendu.
+    A décider avant de coder : rendre un neuf, lever une erreur, ou garder (objet d'une classe
+    dérivée ou renommée mis à jour exprès).
+    DÉCIDÉ par Baptiste le 31/12/2026 vers 18:58 : « Lever une erreur » (question posée avec le choix d'un objet neuf,
+    recommandé, et celui de ne rien changer). L'erreur nomme les deux classes ; mode par défaut seul, rehydrate=False
+    continue de rendre un objet neuf (dit dans la question).

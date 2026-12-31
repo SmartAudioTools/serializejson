@@ -211,11 +211,11 @@ def test_mise_a_jour_des_types_exacts(fabrique, vivant, dans):
 
 
 def test_mise_a_jour_contenu_transmis_autrement():
-    # pas de "__items__" : ne pas vider un contenu que le document ne dit pas vide
+    # pas de "__items__" : le contenu est dans les arguments du constructeur [DAT-37]
     vivant = DicoParArgument(b=2)
     serializejson.loads(serializejson.dumps(DicoParArgument(a=1)), obj=vivant, rehydrate=False,
                         authorized_classes=CLASSES, updatables_classes=CLASSES)
-    assert vivant == {"b": 2}
+    assert vivant == {"a": 1}
     table, autre = Table(), Table()
     table["a"], autre["b"] = 1, 2
     serializejson.loads(serializejson.dumps(table), obj=autre, rehydrate=False,

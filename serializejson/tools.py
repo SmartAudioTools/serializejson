@@ -1349,7 +1349,11 @@ def instance(
     if argsSup:
         __state__ = argsSup
 
-    if __state__:
+    if (__state__ is inst and isinstance(inst, dict)
+            and not hasattr(type(inst), "__setstate__")):
+        # dict qui est son propre __dict__ (accès o.cle) [DAT-35]
+        inst.__dict__ = inst
+    elif __state__:
         if hasattr(type(inst), "__setstate__"):
             # j'ai du remplacer hasMethod(inst,"__setstate__") par hasattr(inst,"__setstate__") pour pouvoir deserialiser des sklearn.tree._tree.Tree en json "__setstate__" n'est pas reconnu comme étant une methdoe !? alors que bien là .
             inst.__setstate__(__state__)
@@ -1384,7 +1388,8 @@ def _cles_encodees(dic):
             or not all(isinstance(cle, str) for cle in dic))
 
 
-def from_name(path, accept_dict_as_object=False, materialize=None, **variables):
+def from_name(path, accept_dict_as_object=False, materialize=None, brut=False,
+              **variables):
     """Voir `_from_name` ; relit aussi les chemins de l'ANCIENNE grammaire.
 
     Avant DAT-5, une clé ['...'] s'écrivait sans échappement et le segment se
@@ -1393,7 +1398,8 @@ def from_name(path, accept_dict_as_object=False, materialize=None, **variables):
     le chemin est réécrit dans la grammaire actuelle et relu [DAT-13].
     """
     try:
-        return _from_name(path, accept_dict_as_object, materialize, **variables)
+        return _from_name(path, accept_dict_as_object, materialize, brut,
+                          **variables)
     except RenvoiAmbigu:
         raise
     except Exception:
@@ -1401,7 +1407,7 @@ def from_name(path, accept_dict_as_object=False, materialize=None, **variables):
         if neuf == path:
             raise
         try:
-            return _from_name(neuf, accept_dict_as_object, materialize,
+            return _from_name(neuf, accept_dict_as_object, materialize, brut,
                               **variables)
         except Exception:
             pass
@@ -1428,7 +1434,8 @@ def _chemin_ancien_vers_neuf(path):
         i = fin + 2
 
 
-def _from_name(path, accept_dict_as_object=False, materialize=None, **variables):
+def _from_name(path, accept_dict_as_object=False, materialize=None, brut=False,
+               **variables):
     """fonction qui permet d'evaluer une expression pour acceder à une valeure à partir de son nom qualifié
     fonctionne comme eval, mais securisé en acceptant juste la qualification avec "." et l'indexation avec des []
     ATTENTION cette fonction n'a pas été testée à fond,il faudrait ecrire des tests!
@@ -1568,7 +1575,11 @@ def _from_name(path, accept_dict_as_object=False, materialize=None, **variables)
                             # ['2'] tomberait sur la mauvaise)
                             from serializejson import _decode_cle
                             cle = _decode_cle(key)
-                            if cle is not key and cle in current:
+                            if brut and key in current:
+                                # document resté en dicts : ses clés sont
+                                # celles que le chemin porte
+                                current = current[key]
+                            elif cle is not key and cle in current:
                                 # materialize : le document se lit encore
                                 if (materialize is not None
                                         and "__class__" in current):

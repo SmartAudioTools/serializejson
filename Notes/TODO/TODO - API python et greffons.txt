@@ -126,11 +126,15 @@ urgence avec les items par ordre décroissant d'urgence ».
     Trouvé par W13 en codant API-23, exécuté, préexistant (identique à 7dc7b13). Liste de scalaires : « [\n\t0, » par
     append contre « [0,1] » par dump ; bytes : « \n}\n] » contre « \n\t}\n] ». Cosmétique, la relecture est la même.
 
-[A FAIRE - 30/12/2026] Encoder.append dans un fichier ouvert en "ab" : aucun élément écrit avant close() [API-26]
+[FAIT W13 - 30/12/2026] Encoder.append dans un fichier ouvert en "ab" : aucun élément écrit avant close() [API-26]
     Trouvé à la relecture d'API-23, exécuté (3.13), préexistant. Trois append avec wait_writes : le fichier ne contient
     que « [ ». Programme tué : tout le tampon (64 Ko) est perdu. Piste : vider le tampon après l'élément, le « ] » seul
     attendant close().
 
-[A FAIRE - 30/12/2026] append : mémoire pleine au dépôt du dernier bloc, wait_writes peut attendre sans fin [FIL-20]
-    Trouvé à la relecture d'API-23, lu seulement, très improbable. L'exception laisse `dernier` levé dans WriterThread :
+[FAIT W13 - 30/12/2026] append : mémoire pleine au dépôt du dernier bloc, wait_writes peut attendre sans fin [FIL-20]
+    Trouvé à la relecture d'API-23, très improbable ; reproduit par une panne provoquée. L'exception laisse `dernier` levé dans WriterThread :
     le maillon est décompté deux fois. Piste : le remettre à faux dans le rattrapage.
+
+[A FAIRE] Encoder.append, fichier ouvert en "ab" : l'ajout qui suit une erreur de sérialisation échoue [API-27]
+    Trouvé à la relecture du lot D (31/12/2026), exécuté, déjà présent avant ce lot. La liste est bien réparée, mais
+    l'append suivant lève io.UnsupportedOperation: read (_open_for_append). En "a+b", tout est correct.

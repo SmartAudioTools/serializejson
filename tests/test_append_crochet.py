@@ -146,6 +146,23 @@ def test_fichier_en_mode_ajout(tmp_path):
     assert serializejson.load(p) == [{"i": i} for i in range(3)]
 
 
+def test_fichier_en_mode_ajout_elements_ecrits(tmp_path):
+    # [API-26] seul le crochet attend close()
+    p = str(tmp_path / "a.json")
+    with open(p, "ab") as f:
+        encodeur = Encoder(f, indent=None)
+        for i in range(3):
+            encodeur.append({"i": i})
+            serializejson.wait_writes()
+            with open(p) as lu:
+                assert json.loads(lu.read() + "]") == [
+                    {"i": k} for k in range(i + 1)]
+        encodeur.close()
+    serializejson.wait_writes()
+    with open(p) as lu:
+        assert json.load(lu) == [{"i": i} for i in range(3)]
+
+
 def test_disque_plein(tmp_path):
     p = str(tmp_path / "a.json")
     encodeur = Encoder(p, index=None)

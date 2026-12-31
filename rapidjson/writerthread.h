@@ -480,7 +480,7 @@ public:
 
     // À appeler avant puis après le vidage qui pousse le dernier bloc. Le
     // tampon s'était rempli pile : un bloc vide porte la marque.
-    void marqueDernier() { dernier = true; }
+    void marqueDernier(bool oui = true) { dernier = oui; }
     void finitMaillon() {
         if (dernier)
             pousse(nullptr, 0);

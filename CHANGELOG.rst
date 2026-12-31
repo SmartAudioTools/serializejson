@@ -97,8 +97,8 @@ Unreleased
 * change: ``Encoder.append`` writes the closing bracket with every element,
   over the previous one, where it used to be written by ``close()`` only: the
   file is a complete json list between two appends, even if the program is
-  killed. Files opened in append mode (``"ab"``) are
-  still only complete after ``close()``.
+  killed. In a file opened in append mode (``"ab"``) the bracket is
+  still written by ``close()``.
   For a file object given by the caller, ``append`` now returns once the
   element is written, so that the caller can close its file at any time
 * change: iterating over a file (``for element in Decoder(file)`` or
@@ -107,6 +107,29 @@ Unreleased
   the file were complete. A number cut by the end of the file is no longer
   returned. A file being filled by another program can raise it too, if read
   while an element is being written
+* fix: ``loads(obj=...)`` silently kept the value of the live object when the
+  constructor argument in the document was ``0``, ``""``, ``False`` or ``None``;
+  nested objects of the same class could be mixed up, and an object used twice
+  in the document could come back as two objects. An object with a mutable
+  constructor argument may now be created again instead of being kept. The
+  constructor arguments of the root object itself were ignored: they are now
+  applied, by calling ``__init__`` again on it if needed; its attributes that
+  are not in the document are kept
+* fix: ``loads(obj=..., rehydrate=False)`` failed or gave a wrong object for
+  shared instances of ``dict`` or ``list`` subclasses, ``Counter`` subclasses,
+  and classes with ``__getnewargs__``. Without ``updatables_classes``, the
+  root object is now updated: it was returned unchanged. If it is not of the
+  class of the document, a new object is returned
+  An attribute that is not in the document is no longer deleted from an object
+  written with constructor arguments
+* fix: an instance of a ``dict`` subclass which is its own ``__dict__`` could
+  not be loaded
+* fix: a dict with a ``"__class__"`` key as the only constructor argument, and a
+  ``$ref`` to a value under a non-string key of a dict that also has an
+  ``"__init__"`` or ``"__class__"`` key, were written in a form that could not be
+  loaded. Documents already written that way still cannot
+* fix: ``Encoder.append`` to a file opened in append mode (``"ab"``) wrote nothing
+  before ``close()``: only the closing bracket now waits for it
 * fix: ``wait_writes`` also waits for the elements appended by an ``Encoder``
   that is still open
 * fix: an iteration could end or fail early when a read of the file stopped

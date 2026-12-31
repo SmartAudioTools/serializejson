@@ -570,6 +570,9 @@ def _retiens_chemin(obj, chemin):
 # entier lu par le C (2 deque, 3 Counter, 4 OrderedDict, 5 defaultdict)
 _collections_natives = {deque: 2, Counter: 3, OrderedDict: 4, defaultdict: 5}
 
+# contenu fixé à la création : jamais mis à jour sur place
+_contenu_immuable = (tuple, frozenset, str, bytes, bytearray, int, float, complex)
+
 # __reduce__ qui rendent les éléments à part (écrits sous "__items__")
 _reduce_a_elements = (
     object.__reduce__,
@@ -1733,9 +1736,9 @@ class Encoder(rapidjson.Encoder):
         if the program is killed. While an element is being written, it is
         not. For a path, writing goes on in the background after the return of
         append(): `serializejson.wait_writes()` waits for it. For a file
-        object, append() returns once the element is written. Exception: a file
-        opened in append mode ("ab") is only complete after `close()`: until
-        then, elements and bracket may still be in memory.
+        object, append() returns once the element is written. Exception: into a
+        file opened in append mode ("ab"), the bracket is only written by
+        `close()`.
 
         The file can be reloaded in one call with `load()`, or element by
         element with `for element in Decoder(file)`.
@@ -1861,8 +1864,7 @@ class Encoder(rapidjson.Encoder):
             fin = (b"]", 0) if plat else (b"\n]", 1)
             # le fichier de l'appelant se referme quand il veut, et son
             # descripteur repart à un autre fichier : tout y est posé au
-            # retour, crochet compris (API-23). Sauf "ab" : le tampon n'y est
-            # vidé que plein, ou à close()
+            # retour, crochet compris (API-23)
             bloque = (self.disk_write_mode == "blocking"
                       or fp is not getattr(self, "_fp_a_nous", None))
             if rang < 0:
@@ -2403,7 +2405,9 @@ class Encoder(rapidjson.Encoder):
                             and not (
                                 self.numpy_array_to_list and type_first is numpy.ndarray
                             )
-                            and ((type_first is not dict) or "__class__" in args[0])
+                            # déballé, un dict passerait pour des arguments
+                            # nommés [DAT-39]
+                            and type_first is not dict
                         ):
                             dictionnaire[method] = args[0]
                         else:
@@ -3074,7 +3078,7 @@ class Decoder(rapidjson.Decoder):
             return self.__call__(json=json, obj=obj)
         # obj est l'homologue vivant de la racine, adopté par le crochet
         # construct au fil du parse ; passé au C il basculerait sur la voie
-        # update (document entier en dicts, puis _exploreToUpdate)
+        # update (document entier en dicts, puis _maj)
         self._live_root = obj
         self._discarded = []
         try:
@@ -3149,6 +3153,9 @@ class Decoder(rapidjson.Decoder):
     construct = None
     _live_root = None
     _discarded = None
+    # {id: vivant déjà adopté}, un seul rôle par lecture : créé et effacé par
+    # le C (SjAdoptes) avant tout _construct qui a des `keys`
+    _adoptes = None
 
     def _construct(self, class_str, args, slot, ancestor, keys):
         # Appelé par le C (mode rehydrate) quand une enveloppe n'a pas de plan
@@ -3163,8 +3170,10 @@ class Decoder(rapidjson.Decoder):
         # premier enfant nommé) : le vivant y est lu par l'accesseur du
         # parent, qui doit être de cette classe exacte. L'homologue de même
         # classe est adopté si ses arguments se réconcilient (_reconcile)
+        # args None : sans argument si slot vaut 0, sinon l'argument est None
         if class_str not in self._authorized_classes_strs:
             return None
+        sans_argument = args is None and slot == 0
         try:
             cls = constructors[class_str]
         except KeyError:
@@ -3174,9 +3183,12 @@ class Decoder(rapidjson.Decoder):
         if keys is not None:
             if ancestor is None and not keys:
                 live = self._live_root
-                if live is not None and not (
-                    type(live) is cls and _conteneur_plein(live)
+                if live is not None and (
+                    type(live) is not cls
+                    or not _conteneur_plein(live)
+                    and (sans_argument or self._reconcile(live, args, slot))
                 ):
+                    self._adoptes[id(live)] = live
                     return live
             else:
                 live = self._live_root if ancestor is None else ancestor
@@ -3184,10 +3196,13 @@ class Decoder(rapidjson.Decoder):
                     if live is None:
                         break
                     live = _descend(live, key)
-                if type(live) is cls and not _conteneur_plein(live) and (
+                if type(live) is cls and id(live) not in self._adoptes and (
+                    not _conteneur_plein(live)
+                ) and (
                     not self.updatableClassStrs
                     or class_str in self.updatableClassStrs
-                ) and self._reconcile(live, args, slot):
+                ) and (sans_argument or self._reconcile(live, args, slot)):
+                    self._adoptes[id(live)] = live
                     return live
         # construction sans état, par la voie classique (mêmes formes
         # d'arguments : liste, dict, scalaire déballé)
@@ -3206,9 +3221,12 @@ class Decoder(rapidjson.Decoder):
         # construit un neuf, le vivant sera défaussé en fin de parse.
         # Jamais d'application à l'aveugle : un setter n'est pas neutre
         # (QWidget.setParent cache le widget, même parent identique)
-        if not args:
-            return True
+        if isinstance(args, (list, tuple, dict)) and not args:
+            return True    # sans argument ; 0, "" ou False en est un
+        # un argument modifiable égal mais distinct compte pour différent :
+        # garder l'ancien romprait le partage écrit dans le document [DAT-40]
         cls = type(live)
+        ecrits = args
         # argument unique écrit déballé (forme de l'écrivain), ou séquence
         # qui EST l'argument (remove_add_braces)
         if not isinstance(args, (list, tuple, dict)) or (
@@ -3226,15 +3244,7 @@ class Decoder(rapidjson.Decoder):
         if nommes is None:
             # arguments sans nom (constructeur compilé, __new__) :
             # comparés en bloc à ceux du réducteur du vivant, rien d'applicable
-            try:
-                vivants = tuple_from_instance(live)[1]
-            except Exception:
-                vivants = None
-            ok = (
-                isinstance(vivants, (list, tuple))
-                and len(vivants) == len(args)
-                and all(map(_egaux, vivants, args))
-            )
+            ok = _memes_arguments(live, args, slot)
         else:
             ok = True
             for nom, valeur in nommes.items():
@@ -3272,6 +3282,10 @@ class Decoder(rapidjson.Decoder):
                     ok = False
                     break
         if not ok:
+            if live is self._live_root and self._regreffe(live, {
+                    "__class__": class_str_from_class(cls),
+                    "__new__" if slot == 1 else "__init__": ecrits}):
+                return True
             if self._discarded is not None:
                 self._discarded.append(live)
             return False
@@ -3386,31 +3400,23 @@ class Decoder(rapidjson.Decoder):
             self.root is None and self.json_startswith_curly
         ):  # en vrai c'est pas forcement le root ,si par exeple le root est une liste ...
             self.root = dict_
-        if self._updating:
-            id_ = id(dict_)
-            self.ancestors.append(id_)
         return dict_
 
     def end_object(self, inst):
         # self._counter += 1
         # self._deserializeds.add()
-        if self._updating:
-            self.ancestors.pop()  # se retire lui meme
         class_str = inst.get("__class__", None)
+        if self._updating:
+            # document gardé en dicts : _maj le parcourt une fois entier
+            if class_str is None:
+                if len(inst) == 1 and "$ref" in inst:
+                    inst["$ref"] = RefEnAttente(inst["$ref"])
+                    self.duplicates_to_replace.append(inst)
+                elif self._class_from_attributes_names:
+                    self._reconnait(inst)
+            return inst
         if class_str is not None:
-            if self._updating:
-                if class_str in self.updatableClassStrs:
-                    # tous les niveaux ouverts, pas le seul parent : un dict
-                    # intermédiaire arrêtait la recréation [DAT-36]
-                    self.node_has_descendants_to_recreate.update(self.ancestors)
-                else:
-                    recree = self._exploreDictToReCreateObjects(inst)
-                    if type(recree) is dict and "__class__" in recree:
-                        # vrai dict ayant cette clé, pas une enveloppe
-                        self._dicts_recrees[id(recree)] = recree
-                    return recree  # idealement faudrait pouvoir eviter d'explorer, et aller directement rédydrater les descendant , le problème c'est que l'hydrattation n'est pas in place et les objet qui les contiennent de vont pas avoir leur champs mis à jour ... ex dans une liste
-            else:
-                return self._inst_from_dict(inst)
+            return self._inst_from_dict(inst)
         # pour reconnaissant d'objet juste à partir des attributes
         elif "$ref" in inst and len(inst) == 1:
             # les cibles HORS d'une tranche chargée par chemin ne se résolvent
@@ -3427,8 +3433,7 @@ class Decoder(rapidjson.Decoder):
                 else:
                     if inst is inst_potential:
                         raise Exception('{"$ref": "%s"} pointing to himself' % inst["$ref"])
-                    if (type(inst_potential) is dict and "__class__" in inst_potential
-                            and not (self._updating and id(inst_potential) in self._dicts_recrees)):
+                    if type(inst_potential) is dict and "__class__" in inst_potential:
                         # objet pas encore recréé : créé par anticipation
                         return self._materialize(inst_potential)
                     return inst_potential
@@ -3437,35 +3442,26 @@ class Decoder(rapidjson.Decoder):
             # jamais en dotdict : une copie ne serait pas remplacée
             return inst
         elif self._class_from_attributes_names:
-            class_from_attributes_names = self._class_from_attributes_names
-            attributes_tuple = tuple(sorted(inst))
-            if attributes_tuple in class_from_attributes_names:
-                inst["__class__"] = class_from_attributes_names[attributes_tuple]
-                recognized = True
-            else:
-                attributes_set = set(attributes_tuple)
-                for attribute_names in class_from_attributes_names.keys():
-                    if attributes_set.issuperset(attribute_names):
-                        inst["__class__"] = class_from_attributes_names[attribute_names]
-                        recognized = True
-                        break
-                else:
-                    recognized = False
-            if recognized:
-                if self._updating:
-                    if inst["__class__"] in self.updatableClassStrs:
-                        # tous les niveaux ouverts, pas le seul parent : un dict
-                        # intermédiaire arrêtait la recréation [DAT-36]
-                        self.node_has_descendants_to_recreate.update(self.ancestors)
-                    else:
-                        # idealement faudrait pouvoir eviter d'explorer, et aller directement rédydrater les descendant , le problème c'est que l'hydrattation n'est pas in place et les objet qui les contiennent de vont pas avoir leur champs mis à jour ... ex dans une liste
-                        return self._exploreDictToReCreateObjects(inst)
-                else:
-                    # pas de verification les objets recognized sont considérés comme authorized  #self._inst_from_dict(inst)
-                    return instance(**inst)
+            if self._reconnait(inst):
+                # pas de verification les objets recognized sont considérés comme authorized  #self._inst_from_dict(inst)
+                return instance(**inst)
         if self.dotdict:
             return dotdict(inst)
         return inst
+
+    def _reconnait(self, inst):
+        # classe reconnue aux noms des attributs : posée sous "__class__"
+        class_from_attributes_names = self._class_from_attributes_names
+        attributes_tuple = tuple(sorted(inst))
+        if attributes_tuple in class_from_attributes_names:
+            inst["__class__"] = class_from_attributes_names[attributes_tuple]
+            return True
+        attributes_set = set(attributes_tuple)
+        for attribute_names in class_from_attributes_names.keys():
+            if attributes_set.issuperset(attribute_names):
+                inst["__class__"] = class_from_attributes_names[attribute_names]
+                return True
+        return False
 
     # (pas de __call__ Python : le tp_call C de rapidjson.Decoder exécute le
     # protocole — garde amortie, attributs volatils, json_startswith_curly,
@@ -3489,22 +3485,27 @@ class Decoder(rapidjson.Decoder):
         # mise à jour d'un objet existant — appelée par le C, qui a déjà posé
         # les attributs volatils et json_startswith_curly
         self._updating = True
-        self.ancestors = deque()
-        self.ancestors.append(None)
-        self.node_has_descendants_to_recreate = set()
-        self._dicts_recrees = {}   # {id: dict}, dicts à clé "__class__"
-        loaded_dict = rapidjson.Decoder._decode(
-            self, json, chunk_size=self.chunk_size
-        )
-        loaded = self._exploreToUpdate(obj, loaded_dict)
-        if self.duplicates_to_replace:
-            self._resolve_duplicates(loaded)
-        del self.duplicates_to_replace
-        del self.ancestors
-        del self.node_has_descendants_to_recreate
-        del self._dicts_recrees
-        self._updating = False
-        return obj
+        self._noeuds_faits = {}    # {id(noeud): [noeud, résultat]}
+        self._vivants_pris = {}    # {id: objet vivant déjà mis à jour}
+        self._renvois_connus = {}  # {id(marqueur): noeud visé}
+        try:
+            document = rapidjson.Decoder._decode(
+                self, json, chunk_size=self.chunk_size
+            )
+            if self.duplicates_to_replace:
+                self._suit_renvois(document)
+            loaded = self._maj(obj, document, racine=True)
+            if self.duplicates_to_replace:
+                self._resolve_duplicates(loaded, {
+                    id_: self._noeuds_faits[id(noeud)][1]
+                    for id_, noeud in self._renvois_connus.items()})
+        finally:
+            del self.duplicates_to_replace
+            del self._noeuds_faits
+            del self._vivants_pris
+            del self._renvois_connus
+            self._updating = False
+        return loaded
 
     def _materialize(self, dict_):
         # instance d'un objet dont le dict d'enveloppe est encore en
@@ -3560,6 +3561,9 @@ class Decoder(rapidjson.Decoder):
         # l'arbre charge — deterministe, au lieu de gc.collect() suivi d'un
         # gc.get_referrers() par marqueur (couteux : tout le tas a chaque fois)
         _replace_ref_placeholders(loaded, placeholders)
+        for inst, etat in self.__dict__.pop("_etats_en_attente", ()):
+            if id(etat) in placeholders:   # sinon reste d'un appel échoué
+                instance(inst, __state__=placeholders[id(etat)])
         # états qu'un __setstate__ n'a pas pu appliquer sans leurs cibles
         # (attend_ref), dans l'ordre du document
         for placeholder in self.duplicates_to_replace:
@@ -3624,6 +3628,19 @@ class Decoder(rapidjson.Decoder):
             avance.fil.join()
 
     def _inst_from_dict(self, inst):
+        etat = inst.get("__state__")
+        if (type(etat) is dict and len(etat) == 1
+                and type(etat.get("$ref")) is RefEnAttente):
+            # l'état est un renvoi qui ne se suit qu'à la fin du document :
+            # posé là-bas, le marqueur devenait un attribut "$ref" [DAT-35]
+            del inst["__state__"]
+            resultat = self._inst_from_dict(inst)
+            if type(resultat) is dict:     # classe non autorisée, en dict
+                resultat["__state__"] = etat
+            else:
+                self.__dict__.setdefault("_etats_en_attente", []).append(
+                    (resultat, etat))
+            return resultat
         class_str = inst["__class__"]
         if not isinstance(class_str, str):
             # instance déjà construite (mode rehydrate, ou $ref matérialisé) :
@@ -3659,6 +3676,12 @@ class Decoder(rapidjson.Decoder):
                 class_str in ("dict", "dict_non_str_keys")
             ):  # je l'ai mis ici car trop specifique à json pour etre dans tools (qui est partagé avec serializePython et serializeRepr)
                 return dict_non_str_keys(inst)
+            if class_str != "type":
+                for key in ("__init__", "__new__"):
+                    if key in inst and inst[key] is None:
+                        # l'argument None, écrit déballé ; instance() y
+                        # lirait « pas d'argument »
+                        inst[key] = (None,)
             resultat = instance(**inst)
             if valeur_type is not None and valeur_type != "NoneType":
                 self._type_values_cache[valeur_type] = resultat
@@ -3678,163 +3701,254 @@ class Decoder(rapidjson.Decoder):
         raise TypeError(f"{class_str} is not in authorized_classes")
 
     # @profile
-    def _exploreToUpdate(self, obj, loaded_node):
+    def _suit_renvois(self, document):
+        # mise à jour : chaque marqueur {"$ref": ...} du document en dicts est
+        # remplacé par le NOEUD qu'il vise ; visité une seule fois, un noeud
+        # partagé rend partout le même objet [DAT-36]
+        cibles = {}
+        restent = []
+        for marqueur in self.duplicates_to_replace:
+            try:
+                cibles[id(marqueur)] = from_name(
+                    marqueur["$ref"], accept_dict_as_object=True, brut=True,
+                    root=document)
+            except Exception:
+                # clé de dict en enveloppe, ou cible née de la reconstruction :
+                # suivi sur les objets, par _resolve_duplicates
+                restent.append(marqueur)
+        for id_, cible in cibles.items():
+            suivis = {id_}
+            while id(cible) in cibles:
+                if id(cible) in suivis:
+                    raise Exception('{"$ref": ...} circular chain of references')
+                suivis.add(id(cible))
+                cible = cibles[id(cible)]
+            cibles[id_] = cible
+        marqueurs = self.duplicates_to_replace   # vivants : ids non réemployés
+        self.duplicates_to_replace = restent
+        _replace_ref_placeholders(document, cibles)
+        del marqueurs
 
-        # gère le cas où loaded_node est un dictionnaire ----------------------
-        if isinstance(loaded_node, dict):
-            # plutot que set vide un objet peut ne pas avoir d'attributes ni de slots initialisés:
-            obj_keys = None
-            obj_class = obj.__class__
-            if obj_class is dict and ("dict" in self.updatableClassStrs):
-                is_dict = True
-                obj_keys = set(obj)
-                obj
-            else:  # s'assure que c'est une instance
-                is_dict = False
-                class_str = loaded_node.get("__class__")
-                if (
-                    (class_str is not None)
-                    and (class_str in self.updatableClassStrs)
-                    and (class_str == class_str_from_class(obj_class))
-                ):
-                    if class_str == "set":
-                        # on peut udpate le set MAIS PAS LES OJECTS QUI SONT DEDANS !!!! car on ne sait pas quel existant correspond à quel element json
-                        obj.clear()
-                        obj.update(self._exploreDictToReCreateObjects(loaded_node))
-                        return obj
-                    if isinstance(obj, (dict, list, deque)) and (
-                        hasattr(obj, "__dict__") or hasattr(obj_class, "__slots__")
-                    ):
-                        # éléments d'un dérivé de dict, list, deque : remplacés
-                        # d'un bloc, ils ne sont pas des attributs. Les autres
-                        # types sont recréés plus bas [DAT-31]
-                        items = loaded_node.pop("__items__", None)
-                        if items is not None:
-                            if isinstance(items, dict):
-                                items = self._exploreDictToReCreateObjects(items)
-                            else:
-                                items = self._exploreListToReCreateObjects(items)
-                            obj.clear()
-                            if isinstance(obj, dict):
-                                obj.update(items)
-                            else:
-                                obj.extend(items)
-                        elif (
-                            obj_class.__reduce__ in _reduce_a_elements
-                            and obj_class.__reduce_ex__ is object.__reduce_ex__
-                        ):
-                            # aucun élément écrit = objet vide, sauf si la
-                            # classe transmet son contenu autrement
-                            obj.clear()
-                    if hasattr(obj_class, "__setstate__"):
-                        # j'ai du remplacer hasMethod(inst,"__setstate__") par hasattr(inst,"__setstate__") pour pouvoir deserialiser des sklearn.tree._tree.Tree en json "__setstate__" n'est pas reconnu comme étant une methdoe !? alors que bien là .
-                        if "__state__" in loaded_node:
-                            obj.__setstate__(loaded_node["__state__"])
-                        else:
-                            loaded_node.__delitem__("__class__")
-                            if "__init__" in loaded_node:
-                                loaded_node.__delitem__("__init__")
-                            obj.__setstate__(loaded_node)
-                        return obj
-                    if hasattr(obj, "__dict__"):
-                        # A REVOIR : ne marche pas avec les slots
-                        obj_keys = set(obj.__dict__)
-                    if hasattr(obj_class, "__slots__"):
-                        if obj_keys is None:
-                            obj_keys = set()
-                        for slot in slots_from_class(obj_class):
-                            if hasattr(obj, slot):
-                                obj_keys.add(slot)
-            if obj_keys is not None:
-                if not is_dict:
+    def _maj(self, vivant, noeud, racine=False):
+        # objet que donne un noeud du document : `vivant` mis à jour sur place
+        # si sa classe le permet (la racine, passée exprès, toujours), sinon
+        # un objet neuf
+        type_noeud = type(noeud)
+        if type_noeud is not dict and type_noeud is not list:
+            return noeud
+        fait = self._noeuds_faits.get(id(noeud))
+        if fait is not None:
+            return fait[1] if len(fait) == 2 else self._noeud_en_cours(fait)
+        if id(vivant) in self._vivants_pris:
+            vivant = _ABSENT      # partagé avant, distinct dans le document
+        updatables = self.updatableClassStrs
+        if type_noeud is list:
+            if type(vivant) is list and (racine or "list" in updatables):
+                self._prend(noeud, vivant)
+                anciens = vivant[:]
+                vivant[:] = noeud
+                for i, valeur in enumerate(noeud):
+                    vivant[i] = self._maj(
+                        anciens[i] if i < len(anciens) else _ABSENT, valeur)
+                return vivant
+            self._noeuds_faits[id(noeud)] = [noeud, noeud]
+            for i, valeur in enumerate(noeud):
+                noeud[i] = self._maj(_ABSENT, valeur)
+            return noeud
+        class_str = noeud.get("__class__")
+        if class_str is None:
+            if type(noeud.get("$ref")) is RefEnAttente:
+                return noeud
+            if type(vivant) in (dict, dotdict) and (racine or "dict" in updatables):
+                self._prend(noeud, vivant)
+                for cle in [cle for cle in vivant if cle not in noeud]:
+                    del vivant[cle]
+                for cle, valeur in noeud.items():
+                    vivant[cle] = self._maj(vivant.get(cle, _ABSENT), valeur)
+                return vivant
+            neuf = dotdict() if self.dotdict else noeud
+            self._noeuds_faits[id(noeud)] = [noeud, neuf]
+            for cle, valeur in noeud.items():
+                neuf[cle] = self._maj(_ABSENT, valeur)
+            return neuf
+        if (
+            isinstance(class_str, str)
+            and class_str == class_str_from_class(type(vivant))
+            and (class_str in updatables or racine
+                 # non autorisée : _recree refuse, ou la laisse en dict
+                 and class_str in self._authorized_classes_strs)
+            and not isinstance(vivant, _contenu_immuable)
+            and (hasattr(vivant, "__dict__") or hasattr(type(vivant), "__slots__")
+                 or class_str == "set")
+        ):
+            if isinstance(vivant, (dict, list, deque, set)) or not (
+                    "__init__" in noeud or "__new__" in noeud):
+                self._maj_objet(vivant, noeud)
+                return vivant
+            # construit avec des arguments : ils doivent être ceux du vivant,
+            # ou s'y appliquer, sinon l'objet est recréé
+            self._convertit(noeud, ("__init__", "__new__"))
+            if type(noeud["__class__"]) is str:   # sinon créé par un cycle
+                slot = 1 if "__new__" in noeud else 0
+                if self._reconcile(
+                        vivant, noeud["__new__" if slot else "__init__"], slot
+                ) or (racine and self._regreffe(vivant, noeud)):
+                    self._maj_objet(vivant, noeud)
+                    return vivant
+        return self._recree(noeud)
 
-                    setters = serialize_parameters.setters
+    def _prend(self, noeud, vivant):
+        self._noeuds_faits[id(noeud)] = [noeud, vivant]
+        self._vivants_pris[id(vivant)] = vivant
 
-                    if type(setters) is dict:
-                        setters = setters.get(obj_class, False)
-                    if setters is True:
-                        setters = setters_names_from_class(obj_class)
+    def _recree(self, noeud):
+        # objet neuf ; le troisième élément de l'entrée dit « en cours » et
+        # retient les clés déjà converties
+        self._convertit(noeud, noeud)
+        fait = self._noeuds_faits[id(noeud)]
+        fait[1:] = [self._inst_from_dict(noeud)]
+        return fait[1]
 
-                # update dans le cas où l'objet pré-existant est un objet (avec __dict__ pas encore __slot__) ou un dictionnaire --
-                loaded_node_has_descendants_to_recreate = (
-                    id(loaded_node) in self.node_has_descendants_to_recreate
-                )
+    def _convertit(self, noeud, cles):
+        converties = self._noeuds_faits.setdefault(
+            id(noeud), [noeud, None, set()])[2]
+        for cle in cles:
+            if cle in noeud and cle not in converties:
+                noeud[cle] = self._maj(_ABSENT, noeud[cle])
+                converties.add(cle)
+        return converties
 
-                # suprime les attributes de l'objet qui ne sont pas dans loaded..
-                only_in_obj = obj_keys - set(loaded_node)
-                for key in only_in_obj:
-                    if is_dict:
-                        del obj[key]
-                    elif not key.startswith("_"):
-                        obj.__delattr__(key)
+    def _regreffe(self, vivant, noeud):
+        # racine dont les arguments diffèrent : elle doit rester le même
+        # objet, et les reçoit en gardant ses autres attributs, qui peuvent
+        # être absents du document. Faux : impossible, c'est un neuf qui sera
+        # rendu
+        if isinstance(vivant, tuple(rehydrate_discarders)):
+            return True     # Qt : une fenêtre racine n'est jamais remplacée
+        cls = type(vivant)
+        class_str = noeud["__class__"]
+        arguments = {}
+        for cle in ("__init__", "__new__"):
+            if cle in noeud:
+                args = noeud[cle]
+                if class_str in remove_add_braces or not isinstance(
+                        args, (list, tuple, dict)):
+                    args = (args,)
+                arguments[cle] = args
+        if all(_memes_arguments(vivant, args, cle == "__new__")
+               for cle, args in arguments.items()):
+            return True     # différents par le nom seul (argument l, attribut _l)
+        slots = [d for c in cls.__mro__ if "__slots__" in vars(c)
+                 for d in vars(c).values()
+                 if type(d) is types.MemberDescriptorType]
+        if cls.__itemsize__ or cls.__basicsize__ != object.__basicsize__ + (
+            tuple.__itemsize__ * (len(slots) + (cls.__dictoffset__ > 0)
+                                  + (cls.__weakrefoffset__ > 0))):
+            return False    # contenu tenu par un type compilé (date, Exception)
+        if (cls.__new__ is object.__new__ and "__init__" in noeud
+                and class_str in self._authorized_classes_strs
+                and constructors.get(class_str, cls) is cls):
+            # construit sur place : ce que __init__ relie à self reste juste
+            args = arguments["__init__"]
+            avant = _etat_brut(vivant, slots)
+            try:
+                if isinstance(args, dict):
+                    vivant.__init__(**args)
+                else:
+                    vivant.__init__(*args)
+            except BaseException:
+                _pose_etat_brut(vivant, slots, avant, efface=True)
+                raise
+            return True
+        neuf = self._inst_from_dict({
+            cle: noeud[cle] for cle in ("__class__", "__init__", "__new__")
+            if cle in noeud})
+        if type(neuf) is not cls:      # classe non autorisée, laissée en dict
+            return False
+        if neuf is not vivant:         # instance unique, rendue par __new__
+            _pose_etat_brut(vivant, slots, _etat_brut(neuf, slots))
+        return True
 
-                # update ou recrer les autres attributes
+    def _noeud_en_cours(self, fait):
+        # cycle : le noeud contient ce renvoi vers lui-même. Il est créé par
+        # anticipation si ses arguments sont prêts, sinon le renvoi attend la
+        # fin de la mise à jour
+        noeud, _, converties = fait
+        class_str = noeud["__class__"]
+        if not isinstance(class_str, str) or (
+            class_str not in ("dict", "dict_non_str_keys")
+            and not (self.unauthorized_classes_as_dict
+                     and class_str not in self._authorized_classes_strs)
+            and all(cle in converties for cle in ("__init__", "__new__")
+                    if cle in noeud)
+        ):
+            return self._materialize(noeud)
+        marqueur = {"$ref": RefEnAttente("root")}
+        self.duplicates_to_replace.append(marqueur)
+        self._renvois_connus[id(marqueur)] = noeud
+        return marqueur
 
-                for key, value in loaded_node.items():
-                    if key not in ("__class__", "__init__"):
-                        if key in obj_keys:
-                            if is_dict:
-                                old_value = obj[key]
-                            else:
-                                old_value = obj.__getattribute__(key)
-                            value = self._exploreToUpdate(old_value, value)
-                        elif loaded_node_has_descendants_to_recreate:
-                            if isinstance(value, dict):
-                                value = self._exploreDictToReCreateObjects(value)
-                            elif isinstance(value, list):
-                                value = self._exploreListToReCreateObjects(value)
-                        if is_dict:
-                            obj[key] = value
-                        elif setters and key in setters:
-                            obj.__getattribute__(setters[key])(value)
-                        else:
-                            obj.__setattr__(key, value)
-                return obj
-            return self._exploreDictToReCreateObjects(loaded_node)
-
-        # gère le cas où loaded_node est une liste ---------------------------
-        if isinstance(loaded_node, list):
-            if isinstance(obj, list) and ("list" in self.updatableClassStrs):
-                # update dans le cas où l'objet pré-existant est une liste
-                len_obj = len(obj)
-                del obj[len(loaded_node) :]
-                for i, value in enumerate(loaded_node):
-                    if i < len_obj and isinstance(value, (list, dict)):
-                        obj[i] = self._exploreToUpdate(obj[i], value)
-                    else:
-                        if isinstance(value, dict):
-                            value = self._exploreDictToReCreateObjects(value)
-                        elif isinstance(value, list):
-                            value = self._exploreListToReCreateObjects(value)
-                        obj.append(value)
-                return obj
-            else:  # sinon replace
-                return self._exploreListToReCreateObjects(loaded_node)
-
-        # gère les autres cas
-        return loaded_node  # replace
-
-    def _exploreDictToReCreateObjects(self, loaded_node):
-        if id(loaded_node) in self._dicts_recrees:
-            return loaded_node
-        if id(loaded_node) in self.node_has_descendants_to_recreate:
-            for key, value in loaded_node.items():
-                if isinstance(value, dict):  # and "__class__" in value
-                    loaded_node[key] = self._exploreDictToReCreateObjects(value)
-                elif isinstance(value, list):
-                    loaded_node[key] = self._exploreListToReCreateObjects(value)
-        if "__class__" in loaded_node:
-            return self._inst_from_dict(loaded_node)
-        else:
-            return loaded_node
-
-    def _exploreListToReCreateObjects(self, loaded_node):
-        for i, value in enumerate(loaded_node):
-            if isinstance(value, dict):
-                loaded_node[i] = self._exploreDictToReCreateObjects(value)
-            elif isinstance(value, list):
-                loaded_node[i] = self._exploreListToReCreateObjects(value)
-        return loaded_node
+    def _maj_objet(self, vivant, noeud):
+        self._prend(noeud, vivant)
+        classe = type(vivant)
+        valeurs = {cle: valeur for cle, valeur in noeud.items()
+                   if cle not in ("__class__", "__init__", "__new__", "__items__")}
+        if isinstance(vivant, (dict, list, deque, set)):
+            # contenu remplacé d'un bloc : il n'est pas fait d'attributs
+            if "__items__" in noeud:
+                contenu = self._maj(_ABSENT, noeud["__items__"])
+            elif "__init__" in noeud or "__new__" in noeud:
+                # contenu passé au constructeur (set, Counter) [DAT-37]
+                contenu = self._inst_from_dict({
+                    cle: self._maj(_ABSENT, noeud[cle])
+                    for cle in ("__class__", "__init__", "__new__")
+                    if cle in noeud})
+            else:
+                # rien d'écrit = vide, sauf si la classe le transmet autrement
+                contenu = () if (
+                    classe.__reduce__ in _reduce_a_elements
+                    and classe.__reduce_ex__ is object.__reduce_ex__
+                ) else None
+            if contenu is not None:
+                vivant.clear()
+                if isinstance(vivant, (dict, set)):
+                    vivant.update(contenu)
+                else:
+                    vivant.extend(contenu)
+        if hasattr(classe, "__setstate__") or "__state__" in valeurs:
+            etat = (valeurs["__state__"] if "__state__" in valeurs else valeurs)
+            etat = self._maj(_ABSENT, etat)
+            if etat is valeurs:    # en appel direct, même pour un état vide
+                vivant.__setstate__(etat)
+            else:
+                self._inst_from_dict({"__class__": vivant, "__state__": etat})
+            return
+        if "__dict__" in valeurs:
+            self._inst_from_dict({
+                "__class__": vivant,
+                "__dict__": self._maj(_ABSENT, valeurs["__dict__"])})
+            return
+        noms = set(getattr(vivant, "__dict__", ()))
+        if hasattr(classe, "__slots__"):
+            noms.update(slot for slot in slots_from_class(classe)
+                        if hasattr(vivant, slot))
+        setters = serialize_parameters.setters
+        if type(setters) is dict:
+            setters = setters.get(classe, False)
+        if setters is True:
+            setters = setters_names_from_class(classe)
+        if "__init__" not in noeud and "__new__" not in noeud:
+            for nom in noms:
+                if nom not in valeurs and not nom.startswith("_"):
+                    delattr(vivant, nom)
+        # sinon ces attributs peuvent venir des arguments du constructeur
+        for nom, valeur in valeurs.items():
+            valeur = self._maj(
+                getattr(vivant, nom) if nom in noms else _ABSENT, valeur)
+            if setters and nom in setters:
+                getattr(vivant, setters[nom])(valeur)
+            else:
+                setattr(vivant, nom, valeur)
 
     # ---------------------------------
 
@@ -5052,6 +5166,35 @@ _ABSENT = object()
 _noms_arguments_cache = {}
 
 
+def _etat_brut(objet, slots):
+    # (attributs, valeurs des __slots__ remplis), lus par les descripteurs
+    pleins = {}
+    for slot in slots:
+        try:
+            pleins[slot] = slot.__get__(objet)
+        except AttributeError:
+            pass
+    return dict(getattr(objet, "__dict__", ())), pleins
+
+
+def _pose_etat_brut(objet, slots, etat, efface=False):
+    # même sur un objet figé (dataclass frozen) ; efface : ce que `etat` n'a
+    # pas est retiré
+    attributs, pleins = etat
+    if hasattr(objet, "__dict__"):
+        if efface:
+            objet.__dict__.clear()
+        objet.__dict__.update(attributs)
+    for slot in slots:
+        if slot in pleins:
+            slot.__set__(objet, pleins[slot])
+        elif efface:
+            try:
+                slot.__delete__(objet)
+            except AttributeError:
+                pass
+
+
 def _conteneur_plein(live):
     # dérivé de dict, de list ou de deque qui a des éléments : jamais adopté
     # (règle et raison : SjConteneurPlein, rapidjson.cpp) [DAT-34]
@@ -5086,16 +5229,37 @@ def _noms_arguments(cls):
 
 
 def _egaux(a, b):
-    # identité pour les objets, == pour les valeurs ; une comparaison qui
-    # ne rend pas un booléen net (tableau numpy) compte pour différente
+    # identité pour les objets, == pour les valeurs figées ; une comparaison
+    # qui ne rend pas un booléen net compte pour différente
     if a is b:
         return True
-    if type(a) is not type(b):
+    if type(a) is not type(b) or _modifiable(b):
         return False
     try:
         return bool(a == b)
     except Exception:
         return False
+
+
+def _memes_arguments(vivant, args, slot):
+    # `args` égalent-ils ceux que le réducteur du vivant rend lui-même ?
+    try:
+        # arguments de __new__ : sixième élément
+        vivants = tuple_from_instance(vivant)[5 if slot == 1 else 1]
+    except Exception:
+        return False
+    if isinstance(args, dict):
+        return (isinstance(vivants, dict) and vivants.keys() == args.keys()
+                and all(_egaux(vivants[nom], args[nom]) for nom in args))
+    return (isinstance(vivants, (list, tuple)) and len(vivants) == len(args)
+            and all(map(_egaux, vivants, args)))
+
+
+def _modifiable(valeur):
+    if isinstance(valeur, (tuple, frozenset)):
+        return any(map(_modifiable, valeur))
+    return (isinstance(valeur, (list, dict, set, deque, bytearray, ndarray))
+            or hasattr(valeur, "__dict__") and not callable(valeur))
 
 
 def _inscriptible(live, nom):
@@ -5112,14 +5276,15 @@ def _inscriptible(live, nom):
 
 def _descend(live, key):
     # un pas de la chaîne des clés sur les objets vivants (mode rehydrate) ;
-    # une clé '~…' est un lecteur virtuel posé par un greffon ; un couple
-    # (slot, classe) reste sur place si l'objet est de cette classe exacte
-    # (parent adopté : ses arguments de constructeur sont les vivants)
+    # une clé '~…' est un lecteur virtuel posé par un greffon ; une liste
+    # [slot, classe] (un tuple serait une clé de dict) reste sur place si
+    # l'objet est de cette classe exacte (parent adopté : ses arguments de
+    # constructeur sont les vivants)
     if isinstance(key, int):
         if isinstance(live, (list, tuple)) and -len(live) <= key < len(live):
             return live[key]
         return None
-    if type(key) is tuple:
+    if type(key) is list:
         # sans inscrire la classe dans `constructors` (ce qui priverait ses
         # enveloppes du plan C aux chargements suivants)
         # Sans import non plus : le module d'une classe dont un objet vivant
@@ -5128,6 +5293,8 @@ def _descend(live, key):
         if cls is None:
             cls = _classe_chargee(key[1])
         return live if cls is not None and type(live) is cls else None
+    if not isinstance(key, str):   # tuple, float, None... : clé de dict
+        return live.get(key) if isinstance(live, dict) else None
     if key[:1] == "~":
         getter = rehydrate_getters.get(key)
         return None if getter is None else getter(live)
