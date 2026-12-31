@@ -92,9 +92,11 @@ if getattr(rapidjson, "_sj_interface", None) != _INTERFACE:
            getattr(rapidjson, "_sj_interface", "missing"), _INTERFACE)
     )
 import gc
+import contextlib
 import copyreg
 import atexit
 import errno
+import functools
 import itertools
 import stat
 from copyreg import dispatch_table
@@ -139,6 +141,8 @@ from .tools import (
     class_from_class_str,
     from_name,
     RenvoiAmbigu,
+    _slots_pour_setstate,
+    etat_pour_setstate,
     _get_getters,
     _get_setters,
     _get_properties,
@@ -226,16 +230,22 @@ _TPFLAGS_HEAPTYPE = 1 << 9
 # --- FONCTIONS BASED API ----------------------
 
 
+def _nom_de_fichier(file):
+    # pathlib.Path, partout où un chemin est attendu [API-22]
+    return os.fsdecode(file) if isinstance(file, os.PathLike) else file
+
+
 def dump(obj, file, **argsDict):
     """
     Dump an object into json file.
 
     Args:
         obj: object to dump.
-        file (str or file-like): path or file.
+        file (str, pathlib.Path or file-like): path or file.
         **argsDict: parameters passed to the Encoder (see documentation).
     """
     # on ne referme que ce qu'on a ouvert soi-même
+    file = _nom_de_fichier(file)
     Encoder(**argsDict).dump(obj, file, close=isinstance(file, str))
 
 
@@ -363,7 +373,7 @@ def append(obj, file=None, *, indent="\t", **argsDict):
 
     Args:
         obj: object to dump.
-        file (str or file-like):
+        file (str, pathlib.Path or file-like):
             path or file. The file must be empty or containing a json list.
         indent: indent passed to Encoder.
         **argsDict: other parameters passed to the Encoder (see documentation).
@@ -434,7 +444,7 @@ def load(file, *, obj=None, iterator=False, path=None, **argsDict):
     Load an object from a json file.
 
     Args:
-        file (str or file-like):
+        file (str, pathlib.Path or file-like):
             the json path or file-like object.
         obj (optional):
             if provided, the object `obj` will be updated and no new object will be created.
@@ -479,7 +489,7 @@ def index(file, form=indexation.FORME_DEFAUT,
     Build (or rebuild) the position index of an existing json file.
 
     Args:
-        file (str): the json path.
+        file (str or pathlib.Path): the json path.
         form:
             `"sidecar"` (default) for a hidden file of the same name preceded
             by a dot, `"comment"` for a comment line added at the end of the
@@ -492,7 +502,7 @@ def index(file, form=indexation.FORME_DEFAUT,
         and nothing is then written on disk.
     """
     _attend_ecritures()
-    return indexation.construit(file, form, threshold)
+    return indexation.construit(_nom_de_fichier(file), form, threshold)
 
 
 def paths(file):
@@ -504,7 +514,7 @@ def paths(file):
     indexed ancestor.
     """
     _attend_ecritures()
-    index_ = indexation.lit(file)
+    index_ = indexation.lit(_nom_de_fichier(file))
     return None if index_ is None else sorted(index_["paths"])
 
 
@@ -607,7 +617,12 @@ def _ferme_appends_ouverts():
 atexit.register(_ferme_appends_ouverts)
 
 
+_forks = 0      # forks traversés : le fichier d'avant est celui du parent
+
+
 def _appends_apres_fork():
+    global _forks
+    _forks += 1
     # DAT-19 : la liste reste celle du parent, qui la termine. L'écrivain
     # hérité n'a pas de fil dans l'enfant : le finir bloquerait sa sortie
     for enc in list(_appends_ouverts):
@@ -653,7 +668,7 @@ class Encoder(rapidjson.Encoder):
     class for serialization of python objects into json.
 
     Args:
-        file (str or file-like):
+        file (str, pathlib.Path or file-like):
             The json path or file-like object.
             When specified, the encoded result will be written there
             if you don't pricise file to`dump()` method later.
@@ -1104,7 +1119,7 @@ class Encoder(rapidjson.Encoder):
         self.properties = _get_properties(properties)
         self.getters = _get_getters(getters)
         self.remove_default_values = bool_or_set(remove_default_values)
-        self.file = file
+        self.file = _nom_de_fichier(file)
         if indent is None:
             self.single_line_list_numbers = False
             self.single_line_init = False
@@ -1274,7 +1289,7 @@ class Encoder(rapidjson.Encoder):
 
         Args:
             obj: object to dump.
-            file (optional str or file-like):
+            file (optional str, pathlib.Path or file-like):
                 the json path or file-like object.
                 When specified, json is written into this file.
                 Otherwise json is written into the file passed to `Encoder()` constructor.
@@ -1282,8 +1297,7 @@ class Encoder(rapidjson.Encoder):
                weither dump must close the file after dumping  (True by default).
         """
         self._applique_profil(True)
-        if file is None:
-            file = self.file
+        file = self.file if file is None else _nom_de_fichier(file)
         self._append_reset()
         if not isinstance(file, str):
             self.fp = file
@@ -1309,6 +1323,7 @@ class Encoder(rapidjson.Encoder):
         # et dump rend la main sans avoir composé, dégonflé ni écrit le bloc
         ou = (self._ou_ranger_index(file, voisin and voisin[1])
               if fd is not None and not hors_index else None)
+        forks = _forks
         try:
             self.__call__(obj, fp=self.fp, chunk_size=self.chunk_size,
                           fd=fd,
@@ -1322,7 +1337,7 @@ class Encoder(rapidjson.Encoder):
                 # sans fil d'écriture (flux python) : le renommage se fait ici
                 _pose_voisin(self.fp, voisin, self.durable)
         except BaseException:
-            if voisin is not None:
+            if voisin is not None and forks == _forks:
                 # disque plein : close() revide le tampon et relève la même
                 # erreur — le voisin doit être jeté quand même
                 try:
@@ -1612,19 +1627,9 @@ class Encoder(rapidjson.Encoder):
             self._append_rompt()
 
     def _append_fin(self, fp, garde):
-        # fin du dernier maillon à garder. Un flux ouvert en écriture seule se
-        # relit par son chemin, s'il mène toujours au même fichier
-        lecteur = fp
-        if not fp.readable():
-            lecteur = open(self._append_chemin, "rb")
-        try:
-            if lecteur is not fp and not os.path.samestat(
-                    os.fstat(lecteur.fileno()), os.fstat(fp.fileno())):
-                raise OSError("file replaced")
+        # fin du dernier maillon à garder
+        with _relecture(fp, self._append_chemin) as lecteur:
             combien, _dernier, fin = _bornes_maillons(lecteur, garde)
-        finally:
-            if lecteur is not fp:
-                lecteur.close()
         if not combien or combien < garde:
             raise ValueError("elements lost")
         return fin
@@ -1745,7 +1750,7 @@ class Encoder(rapidjson.Encoder):
 
         Args:
             obj: object to dump.
-            file (optional str or file-like): path or file. If provided, the object will be
+            file (optional str, pathlib.Path or file-like): path or file. If provided, the object will be
                 dumped into this file instead of being dumped into the file passed at the Encoder
                 constructor. The file must be empty or contain a json list.
             close :
@@ -1764,6 +1769,8 @@ class Encoder(rapidjson.Encoder):
         self._applique_profil(True)
         if file is None:
             file = self.file
+        elif type(file) is not str:
+            file = _nom_de_fichier(file)
         # la liste se poursuit tant qu'on ajoute au MÊME fichier : c'est ce
         # qui permet de tenir le rang des maillons, donc leur index, sans
         # relire le document — changer de cible repart de zéro
@@ -1869,6 +1876,7 @@ class Encoder(rapidjson.Encoder):
                       or fp is not getattr(self, "_fp_a_nous", None))
             if rang < 0:
                 d["_append_ref_relatif"] = False
+            forks = _forks
             # _append_ecrit déplié : réemballer les arguments se paierait à
             # chaque maillon
             d["_append_maillon"] = rang
@@ -1880,7 +1888,8 @@ class Encoder(rapidjson.Encoder):
                                      if self._append_index_tenu else 0),
                     append=(rang, debut) + fin)
             except BaseException:
-                self._append_repare(coupe, rang)
+                if forks == _forks:     # l'enfant n'y touche pas [DAT-27]
+                    self._append_repare(coupe, rang)
                 raise
             finally:
                 d["_append_maillon"] = None
@@ -2681,7 +2690,7 @@ class Decoder(rapidjson.Decoder):
     Decoder for loading objects serialized in json files or strings.
 
     Args:
-        file (string or file-like):
+        file (str, pathlib.Path or file-like):
             the json path or file-like object.
             When specified, the decoder will read json from this file
             if you don't pricise file to`load()` method later.
@@ -2919,7 +2928,7 @@ class Decoder(rapidjson.Decoder):
             numpy_array_from_list = False
             numpy_array_from_heterogenous_list = False
             add_jsonpath = False
-        self.file = file
+        self.file = _nom_de_fichier(file)
         self.setters = _get_setters(setters)
         self.properties = _get_properties(properties)
         self._authorized_classes_strs = _get_authorized_classes_strings(
@@ -2947,15 +2956,22 @@ class Decoder(rapidjson.Decoder):
         self._updating = False
         self._rehydrate = rehydrate
         if rehydrate:
-            self.construct = self._construct  # lu par le C (PyHandler)
+            # nom de la méthode que le C (PyHandler) prend à chaque lecture :
+            # la méthode liée, gardée ici, faisait un cycle, et un décodeur
+            # abandonné attendait le ramasse-miettes [API-21]
+            self.construct = "_construct"
 
         self.numpy_array_from_list = numpy_array_from_list
         self.numpy_array_from_heterogenous_list = numpy_array_from_heterogenous_list
         if numpy_array_from_heterogenous_list:
             self.numpy_array_from_list = True
-            self.end_array = self._end_array_if_numpy_array_from_heterogenous_list
+            self.end_array = functools.partial(
+                type(self)._end_array_if_numpy_array_from_heterogenous_list,
+                weakref.proxy(self))    # sans cycle [API-21]
         elif numpy_array_from_list:
-            self.end_array = self._end_array_if_numpy_array_from_list
+            self.end_array = functools.partial(
+                type(self)._end_array_if_numpy_array_from_list,
+                weakref.proxy(self))
         return self
 
     def load(self, file=None, obj=None, path=None):
@@ -2963,7 +2979,7 @@ class Decoder(rapidjson.Decoder):
         Load object from json file.
 
         Args:
-            file (optional str or file-like):
+            file (optional str, pathlib.Path or file-like):
                 the json path or file-like object.
                 When specified, json is read  from this file.
                 Otherwise json is read from the file passed to `Decoder()` constructor.
@@ -2983,8 +2999,7 @@ class Decoder(rapidjson.Decoder):
         # un dump rend la main avant que le disque ait tout reçu : relire sans
         # attendre donnerait un document tronqué
         _attend_ecritures()
-        if file is None:
-            file = self.file
+        file = self.file if file is None else _nom_de_fichier(file)
         if path is not None:
             return self._load_path(file, path)
         chemin_source = None
@@ -3183,8 +3198,23 @@ class Decoder(rapidjson.Decoder):
         if keys is not None:
             if ancestor is None and not keys:
                 live = self._live_root
+                # cls est une fonction si elle vient de `constructors`
+                classe_connue = isinstance(cls, type)
+                if (live is not None and classe_connue
+                        and cls not in type(live).__mro__):
+                    # __reduce__ a pu nommer une fabrique : seul l'objet
+                    # construit dit alors sa classe
+                    if cls.__new__ is not object.__new__:
+                        neuf = self._construct(class_str, args, slot, None,
+                                               None)
+                        if type(neuf) in type(live).__mro__:
+                            return neuf
+                    raise TypeError(
+                        "obj is an instance of %r, but the json document holds"
+                        " an instance of %r"
+                        % (class_str_from_class(type(live)), class_str))
                 if live is not None and (
-                    type(live) is not cls
+                    not classe_connue
                     or not _conteneur_plein(live)
                     and (sans_argument or self._reconcile(live, args, slot))
                 ):
@@ -3358,6 +3388,8 @@ class Decoder(rapidjson.Decoder):
                 # enveloppe (attributs, __state__, kwargs) reste python
                 return (class_, 2)
             if hasattr(class_, "__setstate__"):
+                if _slots_pour_setstate(class_) is not None:
+                    return (class_, 2)   # état recoupé en python [DAT-43]
                 # (classe, 3) : construite en C, état remis en UN appel de
                 # __setstate__ (instance() fait de même, setters/properties
                 # n'y jouent pas) ; l'enveloppe stricte reste « constructeur
@@ -3428,14 +3460,14 @@ class Decoder(rapidjson.Decoder):
                         inst["$ref"], accept_dict_as_object=True,
                         root=self.root, materialize=self._materialize,
                     )  # essaye de remplacer tout de suite si possible
-                except RenvoiAmbigu:
-                    pass   # suivi à la fin du document
-                else:
                     if inst is inst_potential:
                         raise Exception('{"$ref": "%s"} pointing to himself' % inst["$ref"])
                     if type(inst_potential) is dict and "__class__" in inst_potential:
                         # objet pas encore recréé : créé par anticipation
-                        return self._materialize(inst_potential)
+                        inst_potential = self._materialize(inst_potential)
+                except RenvoiAmbigu:
+                    pass   # suivi à la fin du document
+                else:
                     return inst_potential
             inst["$ref"] = RefEnAttente(inst["$ref"])
             self.duplicates_to_replace.append(inst)
@@ -3493,10 +3525,10 @@ class Decoder(rapidjson.Decoder):
                 self, json, chunk_size=self.chunk_size
             )
             if self.duplicates_to_replace:
-                self._suit_renvois(document)
+                document = self._suit_renvois(document)
             loaded = self._maj(obj, document, racine=True)
             if self.duplicates_to_replace:
-                self._resolve_duplicates(loaded, {
+                loaded = self._resolve_duplicates(loaded, {
                     id_: self._noeuds_faits[id(noeud)][1]
                     for id_, noeud in self._renvois_connus.items()})
         finally:
@@ -3513,6 +3545,12 @@ class Decoder(rapidjson.Decoder):
         # __class__/__init__/__new__ et rangée sous "__class__", où sa
         # fermeture la retrouve pour lui appliquer son état
         inst = dict_["__class__"]
+        if isinstance(inst, str) and (
+                inst == "tuple" or inst in self._authorized_classes_strs):
+            classe = class_from_class_str(inst)
+            if isinstance(classe, type) and issubclass(classe, tuple):
+                # éléments pas tous lus : suivi à la fin [DAT-26]
+                raise RenvoiAmbigu(inst)
         if isinstance(inst, str):
             inst = dict_["__class__"] = self._inst_from_dict({
                 key: dict_[key]
@@ -3560,7 +3598,7 @@ class Decoder(rapidjson.Decoder):
         # puis remplacement de toutes leurs occurrences par UN parcours de
         # l'arbre charge — deterministe, au lieu de gc.collect() suivi d'un
         # gc.get_referrers() par marqueur (couteux : tout le tas a chaque fois)
-        _replace_ref_placeholders(loaded, placeholders)
+        loaded = _replace_ref_placeholders(loaded, placeholders)
         for inst, etat in self.__dict__.pop("_etats_en_attente", ()):
             if id(etat) in placeholders:   # sinon reste d'un appel échoué
                 instance(inst, __state__=placeholders[id(etat)])
@@ -3570,8 +3608,13 @@ class Decoder(rapidjson.Decoder):
             attente = placeholder["$ref"].attente
             if attente is not None:
                 inst, state = attente
-                inst.__setstate__({key: placeholders.get(id(value), value)
-                                   for key, value in state.items()})
+                parties = [
+                    partie and {key: placeholders.get(id(value), value)
+                                for key, value in partie.items()}
+                    for partie in (
+                        state if type(state) is tuple else (state,))]
+                inst.__setstate__(
+                    tuple(parties) if type(state) is tuple else parties[0])
         return loaded
 
     def __iter__(self):
@@ -3726,8 +3769,9 @@ class Decoder(rapidjson.Decoder):
             cibles[id_] = cible
         marqueurs = self.duplicates_to_replace   # vivants : ids non réemployés
         self.duplicates_to_replace = restent
-        _replace_ref_placeholders(document, cibles)
+        document = _replace_ref_placeholders(document, cibles)
         del marqueurs
+        return document
 
     def _maj(self, vivant, noeud, racine=False):
         # objet que donne un noeud du document : `vivant` mis à jour sur place
@@ -3846,7 +3890,10 @@ class Decoder(rapidjson.Decoder):
                                   + (cls.__weakrefoffset__ > 0))):
             return False    # contenu tenu par un type compilé (date, Exception)
         if (cls.__new__ is object.__new__ and "__init__" in noeud
-                and class_str in self._authorized_classes_strs
+                # _live_root : classe du document autorisée, ou l'une de ses
+                # dérivées
+                and (vivant is self._live_root
+                     or class_str in self._authorized_classes_strs)
                 and constructors.get(class_str, cls) is cls):
             # construit sur place : ce que __init__ relie à self reste juste
             args = arguments["__init__"]
@@ -3882,7 +3929,10 @@ class Decoder(rapidjson.Decoder):
             and all(cle in converties for cle in ("__init__", "__new__")
                     if cle in noeud)
         ):
-            return self._materialize(noeud)
+            try:
+                return self._materialize(noeud)
+            except RenvoiAmbigu:    # tuple pas entièrement lu [DAT-26]
+                pass
         marqueur = {"$ref": RefEnAttente("root")}
         self.duplicates_to_replace.append(marqueur)
         self._renvois_connus[id(marqueur)] = noeud
@@ -3919,7 +3969,7 @@ class Decoder(rapidjson.Decoder):
             etat = (valeurs["__state__"] if "__state__" in valeurs else valeurs)
             etat = self._maj(_ABSENT, etat)
             if etat is valeurs:    # en appel direct, même pour un état vide
-                vivant.__setstate__(etat)
+                vivant.__setstate__(etat_pour_setstate(classe, etat))
             else:
                 self._inst_from_dict({"__class__": vivant, "__state__": etat})
             return
@@ -4075,10 +4125,17 @@ class Decoder(rapidjson.Decoder):
                 raise StopIteration
             else:
                 raise
-        except Exception:
-            # classe non autorisée... : le lecteur est resté au milieu du
-            # maillon, l'itération s'arrête sur cette erreur
-            self.file_iter.termine()
+        except BaseException as error:
+            # classe non autorisée, constructeur en erreur... : finir de lire
+            # ce maillon, l'appelant qui ravale l'erreur reprend au suivant.
+            # Avant, l'itération s'arrêtait là, sans un mot [API-19]
+            self.file_iter.passe_maillon()
+            if self._ref_rang >= 0:
+                self._ref_rang += 1
+            if isinstance(error, StopIteration):
+                # levé par un constructeur : passerait pour la fin de la liste
+                raise RuntimeError("StopIteration raised while loading an"
+                                   " element") from error
             raise
         finally:
             rapidjson._params_pose(precedents)
@@ -4244,8 +4301,7 @@ class _EncodeurChiffre:
         return self._chiffre(obj, False, True)
 
     def dump(self, obj, file=None, close=True):
-        if file is None:
-            file = self.file
+        file = self.file if file is None else _nom_de_fichier(file)
         self._append_reset()
         if isinstance(file, str):
             self._applique_profil(True)
@@ -4350,7 +4406,10 @@ class _verrou_chemin:
     def __exit__(self, *exc):
         self.verrou.release()
         with _verrou_verrous:
-            entree = _verrous_chemins[self.cle]
+            entree = _verrous_chemins.get(self.cle)
+            if entree is None or entree[0] is not self.verrou:
+                # DAT-27 : l'enfant d'un fork a reçu une table neuve
+                return
             entree[1] -= 1
             if entree[1] == 0:
                 del _verrous_chemins[self.cle]
@@ -4574,8 +4633,7 @@ class _DecodeurChiffre:
             raise ValueError("encryption_key: an encrypted document is read"
                              " as a whole, path is not supported")
         _attend_ecritures()
-        if file is None:
-            file = self.file
+        file = self.file if file is None else _nom_de_fichier(file)
         if not isinstance(file, str):
             if file is None:
                 raise ValueError('Decoder.load need a "file" path/file'
@@ -4604,10 +4662,60 @@ def _replace_ref_placeholders(root, placeholders):
     # Remplace en place, dans les dicts, listes, attributs et slots de l'arbre
     # chargé, les marqueurs {"$ref": ...} (clé : id du marqueur) par leur cible.
     # Parcours itératif (pas de limite de récursion) protégé des cycles.
+    # Un tuple qui contient un marqueur est refait, puis remplacé à son tour :
+    # rend la racine, qui peut être ce tuple [DAT-26]
+    tuples = []
+    _parcourt_ref_placeholders([root], placeholders, tuples)
+    if any(id(value) in placeholders for node in tuples for value in node):
+        refaits = _refait_tuples(tuples, placeholders)
+        for id_, cible in placeholders.items():
+            placeholders[id_] = refaits.get(id(cible), cible)
+        placeholders.update(refaits)
+        _parcourt_ref_placeholders(
+            [placeholders.get(id(root), root), *refaits.values()],
+            placeholders, [])
+        root = placeholders.get(id(root), root)
+    return root
+
+
+def _refait_tuples(tuples, placeholders):
+    # {id(tuple): tuple neuf} pour ceux qui mènent à un marqueur sans passer
+    # par un conteneur modifiable, les plus profonds d'abord
+    refaits = {}
+    finis = set()
+    en_cours = set()
+    for depart in tuples:
+        pile = [depart]
+        while pile:
+            node = pile[-1]
+            if id(node) in finis:
+                pile.pop()
+                continue
+            valeurs = [placeholders.get(id(v), v) for v in node]
+            reste = [v for v in valeurs
+                     if isinstance(v, tuple) and id(v) not in finis]
+            if reste and id(node) not in en_cours:
+                en_cours.add(id(node))
+                pile += reste
+                continue
+            if reste:
+                raise ValueError(
+                    '{"$ref": ...} : a tuple can\'t contain itself directly')
+            valeurs = [refaits.get(id(v), v) for v in valeurs]
+            if any(a is not b for a, b in zip(valeurs, node)):
+                neuf = tuple.__new__(type(node), valeurs)
+                if getattr(node, "__dict__", None):
+                    neuf.__dict__.update(node.__dict__)
+                refaits[id(node)] = neuf
+            finis.add(id(node))
+            pile.pop()
+    return refaits
+
+
+def _parcourt_ref_placeholders(stack, placeholders, tuples):
     from types import ModuleType, FunctionType, BuiltinFunctionType
 
     visited = set()
-    stack = [root]
     while stack:
         node = stack.pop()
         id_node = id(node)
@@ -4630,10 +4738,10 @@ def _replace_ref_placeholders(root, placeholders):
                 elif type(value) not in _leaf_types:
                     stack.append(value)
         elif type_node is tuple:
-            # un marqueur directement dans un tuple n'est pas remplaçable
-            # (immuable), comme avec l'ancien mécanisme ; on explore son contenu
+            # immuable : refait par l'appelant s'il contient un marqueur
+            tuples.append(node)
             for value in node:
-                if type(value) not in _leaf_types:
+                if type(value) not in _leaf_types and id(value) not in placeholders:
                     stack.append(value)
         elif isinstance(node, (type, ModuleType, FunctionType, BuiltinFunctionType)):
             # ne pas se promener dans les classes, modules et fonctions :
@@ -4648,6 +4756,11 @@ def _replace_ref_placeholders(root, placeholders):
                 contenu = list(enumerate(node))
             else:
                 contenu = ()
+                if isinstance(node, tuple):     # namedtuple
+                    tuples.append(node)
+                    stack.extend(value for value in node
+                                 if type(value) not in _leaf_types
+                                 and id(value) not in placeholders)
             for key, value in contenu:
                 replacement = placeholders.get(id(value))
                 if replacement is not None:
@@ -4953,6 +5066,25 @@ def _wrap_append_indent(fp, indent):
     return _AppendIndenter(fp, _append_indent_unit(indent))
 
 
+@contextlib.contextmanager
+def _relecture(fp, chemin=None):
+    # un flux ouvert en écriture seule ("ab", "wb") se relit par son chemin,
+    # s'il mène toujours au même fichier [API-27]
+    if not isinstance(fp, _FLUX_A_DESCRIPTEUR) or fp.readable():
+        yield fp
+        return
+    chemin = chemin or fp.name
+    if isinstance(chemin, int):     # os.fdopen : pas de chemin, open() fermerait
+        yield fp                    # le descripteur de l'appelant
+        return
+    fp.flush()
+    with open(chemin, "rb") as lecteur:
+        if not os.path.samestat(os.fstat(lecteur.fileno()),
+                                os.fstat(fp.fileno())):
+            raise OSError("file replaced")
+        yield lecteur
+
+
 def _open_for_append(fp, indent, queue=True):
     """Ouvre le fichier et le place là où le prochain maillon s'écrit.
 
@@ -5002,11 +5134,12 @@ def _open_for_append(fp, indent, queue=True):
             fp.close()
             raise Exception("serializejson can append only to serialized lists")
         if length >= 2:
-            fp.seek(-1, 2)  # va sur le dernier caractère
-            lastcChar = fp.read(1)
+            with _relecture(fp) as lecteur:
+                lecteur.seek(-1, 2)  # va sur le dernier caractère
+                lastcChar = lecteur.read(1)
+                lecteur.seek(-2, 2)
+                beforlastcChar = lecteur.read(1)
             if lastcChar in (b"]", "]"):
-                fp.seek(-2, 2)
-                beforlastcChar = fp.read(1)
                 if beforlastcChar in (b"\n", "\n"):
                     fp.seek(-2, 2)
                 else:
@@ -5453,6 +5586,15 @@ class _json_object_file_iterator(io.FileIO):
         self.in_simple = False
         self.close()
         return defaut
+
+    def passe_maillon(self):
+        # finit de lire le maillon sur lequel le parseur s'est arrêté
+        try:
+            while not self.shedule_break and self.read(65536):
+                pass
+        except (OSError, ValueError):
+            self.termine()      # fichier illisible ou fermé
+        self.shedule_break = False
 
     _MOTIF_MAILLON = re.compile(r"root\[\d+\]$")
 

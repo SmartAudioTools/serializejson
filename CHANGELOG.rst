@@ -134,6 +134,35 @@ Unreleased
   that is still open
 * fix: an iteration could end or fail early when a read of the file stopped
   right after the opening bracket
+* change: ``loads(obj=...)`` raises ``TypeError`` when ``obj`` is not of the
+  class of the document: ``obj`` was returned unchanged, without an error. With
+  ``rehydrate=False`` a new object is still returned. A document whose root is
+  a native type (``list``, ``dict``, ``int``, ``OrderedDict``...) still returns
+  a new object, without an error, whatever the class of ``obj``
+* change: the ``__setstate__`` of a class with ``__slots__`` but no
+  ``__getstate__`` receives the state given by pickle, a tuple
+  ``(dict or None, dict of the slots)``, instead of a single merged dict, which
+  one written for pickle cannot read. A ``__setstate__`` that expected this
+  merged dict must now accept the tuple. The json format does not change:
+  documents already written can be loaded
+* fix: two ``$ref`` to the same object outside the part loaded with
+  ``load(path=...)`` gave two copies of it
+* fix: a ``$ref`` inside a tuple or a ``namedtuple`` that contains itself
+  through another object could be left as a raw ``{"$ref": ...}`` dict
+* change: when an element cannot be loaded, an iteration over a file raises its
+  error and can then be continued with the next element, where it used to end.
+  A ``StopIteration`` raised by a constructor becomes a ``RuntimeError``: it
+  ended the iteration silently
+* fix: a ``Decoder`` whose iteration is abandoned is freed at once, with its
+  thread and its file, instead of at the next garbage collection
+* ``pathlib.Path`` and any ``os.PathLike`` are accepted wherever a path is
+* fix: ``Encoder.append`` to a file opened for writing only (``"ab"``, ``"wb"``)
+  failed after an error in an element, or on an existing list
+* fix: writing to the file of an ``append`` in progress from the ``__reduce__``
+  of its element raises ``RuntimeError``: the document became unreadable
+* fix: ``os.fork()`` called by a ``__reduce__`` during ``append`` or ``dump``
+  crashed the child process. The child now gets a ``RuntimeError`` and leaves
+  the file to its parent
 
 Version 0.4.0
 -------------

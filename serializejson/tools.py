@@ -12,7 +12,7 @@ import types
 from base64 import b64decode
 from apply import apply
 from pickle import PicklingError
-from copyreg import __newobj__, __newobj_ex__, dispatch_table
+from copyreg import __newobj__, __newobj_ex__, _slotnames, dispatch_table
 from collections.abc import MutableSequence, Mapping
 import sys
 from importlib import import_module
@@ -36,6 +36,35 @@ def class_has_user_getstate(class_):
     # le tri et le filtrage des attributs)
     method = getattr(class_, "__getstate__", None)
     return callable(method) and method is not _object_getstate
+
+
+def _slots_pour_setstate(class_):
+    # noms des slots ; None : __setstate__ reçoit l'état tel qu'il est écrit
+    if (class_has_user_getstate(class_) or class_ in dispatch_table
+            or class_ in serializejson_
+            or issubclass(class_, BaseException)    # son __reduce__ ignore les slots
+            or not callable(getattr(class_, "__setstate__", None))
+            # un __reduce__ écrit en python a pu rendre un simple dict
+            or type(class_.__reduce__) is not types.MethodDescriptorType
+            or type(class_.__reduce_ex__) is not types.MethodDescriptorType):
+        return None
+    return frozenset(_slotnames(class_)) or None
+
+
+_slots_pour_setstate = cached_one_arg_func(_slots_pour_setstate)
+
+
+def etat_pour_setstate(class_, state):
+    """[DAT-43] pickle remet à __setstate__ le tuple (__dict__ ou None, slots)
+    d'une classe à __slots__ ; le json, lui, les écrit fusionnés en un dict,
+    recoupé ici."""
+    if type(state) is not dict:
+        return state
+    slots = _slots_pour_setstate(class_)
+    if slots is None or slots.isdisjoint(state):
+        return state    # aucun slot rempli : pickle aussi rend le seul dict
+    return ({cle: v for cle, v in state.items() if cle not in slots} or None,
+            {cle: v for cle, v in state.items() if cle in slots})
 
 
 # --- PLUGINS API -------------------------------
@@ -1218,13 +1247,14 @@ def attend_ref(inst, state):
     """Whether `state` holds a `$ref` that can only be resolved at the end of
     the document. ``inst.__setstate__`` is then called again once it is: for a
     ``__setstate__`` that uses its values at once instead of storing them."""
-    for value in state.values():
-        ref = value.get("$ref") if type(value) is dict else None
-        if type(ref) is RefEnAttente:
-            # portée par le marqueur, l'attente disparaît avec lui si le
-            # chargement échoue
-            ref.attente = (inst, state)
-            return True
+    for partie in state if type(state) is tuple else (state,):
+        for value in (partie or {}).values():
+            ref = value.get("$ref") if type(value) is dict else None
+            if type(ref) is RefEnAttente:
+                # portée par le marqueur, l'attente disparaît avec lui si le
+                # chargement échoue
+                ref.attente = (inst, state)
+                return True
     return False
 
 
@@ -1356,7 +1386,7 @@ def instance(
     elif __state__:
         if hasattr(type(inst), "__setstate__"):
             # j'ai du remplacer hasMethod(inst,"__setstate__") par hasattr(inst,"__setstate__") pour pouvoir deserialiser des sklearn.tree._tree.Tree en json "__setstate__" n'est pas reconnu comme étant une methdoe !? alors que bien là .
-            inst.__setstate__(__state__)
+            inst.__setstate__(etat_pour_setstate(type(inst), __state__))
         else:
             _setters = serialize_parameters.setters
             if _setters is True:

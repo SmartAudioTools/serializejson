@@ -45,12 +45,6 @@ def test_maillon_rate(tmp_path, ouvre, gros, indent, avant):
         e.append([d, GROS if gros else 1, bytes(range(256)) * 999, Boum()],
                  cible)
     assert lu() == attendu
-    if ouvre == "wb":
-        if avant:  # le flux ne se relit pas : refus, liste intacte
-            with pytest.raises(io.UnsupportedOperation):
-                e.append(1, cible)
-            assert lu() == attendu
-        return
     for i in range(2):
         e.append([d, d], cible)
         attendu.append([{}, {}])

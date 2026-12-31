@@ -242,8 +242,16 @@ inline EnVol& enVol() {
     return *enVolPtr();
 }
 
+// Forks traversés depuis le chargement : un écrivain plus ancien que le
+// dernier est celui du parent (WriterThread::herite).
+inline unsigned& forksVus() {
+    static unsigned n = 0;
+    return n;
+}
+
 inline void enVolApresFork() {
     enVolPtr() = new EnVol;
+    forksVus() += 1;
 }
 
 class WriterThread {
@@ -276,9 +284,7 @@ public:
         fini = false;
         pose = false;
         tue = false;
-#ifndef _WIN32
-        pid = getpid();
-#endif
+        forks = forksVus();
         th = std::thread(&WriterThread::boucle, this);
     }
 
@@ -331,11 +337,7 @@ public:
     // Hérité d'un fork : ses fils n'existent pas dans ce processus, le joindre
     // bloquerait à jamais (DAT-19). Il s'abandonne, sans être détruit.
     bool herite() const {
-#ifdef _WIN32
-        return false;
-#else
-        return pid != getpid();
-#endif
+        return forks != forksVus();
     }
 
     // Ce qui reste en file ne sera pas écrit (DAT-20) : `ecrit` laisse passer
@@ -373,6 +375,8 @@ public:
     // écriture, la référence est rangée pour le prochain point sous GIL.
     void pousse(char* data, size_t taille, Bloc::Mode mode = Bloc::Brut,
                 PyObject* ref = nullptr) {
+        if (herite())
+            return;             // l'enfant d'un fork n'écrit pas [DAT-27]
         {
             std::unique_lock<std::mutex> verrou(m);
             file.push_back(Bloc{data, taille, mode, ref,
@@ -406,6 +410,8 @@ public:
                          int shuffle = 0, int32_t blocksize = 0,
                          Py_ssize_t diff_cols = 0,
                          const char* tag = nullptr) {
+        if (herite())
+            return;             // l'enfant d'un fork n'écrit pas [DAT-27]
         {
             std::unique_lock<std::mutex> verrou(m);
             Bloc b{data, taille, Bloc::Compresse, ref,
@@ -444,6 +450,8 @@ public:
     // fil écrira « "<tag>" » ou « "b64" » selon la décision qu'il a poussée
     // dans sa FIFO en émettant la charge, et relèvera le delta.
     void pousseEtiquette(const char* tag) {
+        if (herite())
+            return;             // l'enfant d'un fork n'écrit pas [DAT-27]
         {
             std::unique_lock<std::mutex> verrou(m);
             Bloc b{nullptr, 0, Bloc::Etiquette, nullptr,
@@ -566,7 +574,7 @@ public:
     // l'attente, sans quoi une sérialisation qui freine gèlerait tous les
     // autres threads python.
     void freineSiBesoin() {
-        if (depuisControle < RAPIDJSON_PAS_DE_CONTROLE)
+        if (depuisControle < RAPIDJSON_PAS_DE_CONTROLE || herite())
             return;
         depuisControle = 0;
         size_t dispo = meminfo("MemAvailable:");
@@ -638,6 +646,8 @@ public:
 
     // errno de la première écriture ratée, 0 sinon
     int erreur() const {
+        if (herite())
+            return ECANCELED;   // son verrou a pu être pris au moment du fork
         std::unique_lock<std::mutex> verrou(m);
         return err;
     }
@@ -1158,9 +1168,7 @@ private:
     }
 
     int fd;
-#ifndef _WIN32
-    pid_t pid;                           // le processus qui a lancé les fils
-#endif
+    unsigned forks;                      // forksVus() au lancement des fils
     int err;                             // sous m
     off_t debut;                         // où le document commence
     bool seRepositionne;                 // voir reculable

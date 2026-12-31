@@ -108,13 +108,15 @@ urgence avec les items par ordre décroissant d'urgence ».
 [FAIT W13 - 30/12/2026] load(iterator=True) : {"$ref": …} brut sous une deque ou un héritier de dict ou de list [DAT-25]
     Trouvé à la relecture de DAT-24, préexistant.
 
-[A FAIRE - 30/12/2026] Renvoi brut {"$ref": …} laissé en silence dans un tuple [DAT-26]
+[FAIT W13 - 31/12/2026] Renvoi brut {"$ref": …} laissé en silence dans un tuple [DAT-26]
+    Voir Notes/DONE/2026-12-31 - Erreurs signalees et ecritures imbriquees.md.
     Trouvé par W13 au fuzz, exécuté (3.13), préexistant. Un tuple imbriqué dans un autre garde le marqueur, à load() comme
     à l'itération : x = []; x.append((x,)); loads(dumps([(x,)])) rend ({"$ref": "root[0].__new__[0]"},). Tuple cyclique à
     la racine, t = ([],); t[0].append(t) : loads(dumps(t)) lève une exception obscure. À l'itération seule, d = {2: None};
     d[2] = (d,) laisse aussi le marqueur. Piste : reconstruire le tuple après coup, sinon lever une erreur claire.
 
-[A FAIRE - 30/12/2026] Rappels non gardés pendant un append : encoder(obj, fp=flux) et fork [DAT-27]
+[FAIT W13 - 31/12/2026] Rappels non gardés pendant un append : encoder(obj, fp=flux) et fork [DAT-27]
+    Voir Notes/DONE/2026-12-31 - Erreurs signalees et ecritures imbriquees.md.
     Trouvé à la relecture de DAT-23 (W13), exécuté, préexistant. Depuis le __reduce__ de l'objet ajouté,
     encoder(obj, fp=le même flux) mêle les deux écritures sans erreur (garde à poser dans le C) ; un os.fork() dont l'enfant
     poursuit la sérialisation y finit en plantage (« free(): invalid pointer »), le fichier du parent reste correct.
@@ -208,7 +210,8 @@ urgence avec les items par ordre décroissant d'urgence ».
     Trouvé par W13 pendant DAT-36, exécuté (3.13), préexistant, voie par défaut : loads(dumps(K(0)), obj=<K(3)>)
     gardait 3. Voir Notes/DONE/2026-12-30 - Relire dans un objet vivant.md.
 
-[A FAIRE - 31/12/2026] obj= d'une autre classe que le document : l'objet passé est rendu, sans erreur [DAT-42]
+[FAIT W13 - 31/12/2026] obj= d'une autre classe que le document : l'objet passé est rendu, sans erreur [DAT-42]
+    Voir Notes/DONE/2026-12-31 - Erreurs signalees et ecritures imbriquees.md.
     Trouvé par la relecture du lot de W13, exécuté (3.13), préexistant, voie par défaut :
     loads(dumps(R(1)), obj=[0]) rend [0] ; avec rehydrate=False un R neuf est rendu.
     A décider avant de coder : rendre un neuf, lever une erreur, ou garder (objet d'une classe
@@ -216,3 +219,15 @@ urgence avec les items par ordre décroissant d'urgence ».
     DÉCIDÉ par Baptiste le 31/12/2026 vers 18:58 : « Lever une erreur » (question posée avec le choix d'un objet neuf,
     recommandé, et celui de ne rien changer). L'erreur nomme les deux classes ; mode par défaut seul, rehydrate=False
     continue de rendre un objet neuf (dit dans la question).
+
+[FAIT W13 - 31/12/2026] Classe à __slots__ (avec ou sans __dict__), __setstate__ sans __getstate__ : illisible [DAT-43]
+    Voir Notes/DONE/2026-12-31 - Erreurs signalees et ecritures imbriquees.md.
+    Trouvé par le Superviseur, exécuté : l'état est écrit en un seul dict fusionné, là où pickle donne à
+    __setstate__ un tuple (dict ou None, dict des slots). Un __setstate__ écrit pour pickle échoue à la relecture.
+
+[A FAIRE - 31/12/2026] Objet partagé écrit d'abord dans un état que __setstate__ consomme : document illisible [DAT-44]
+    Trouvé par le relecteur de W13, exécuté (3.13, 3acb4d9), préexistant, les deux modes de réhydratation :
+    G.__getstate__ rend (self.a,) et G.__setstate__ la range ; loads(dumps([G(x), x])) lève
+    AttributeError "'G' object has no attribute '__state__'" (écrit "$ref": "root[0].__state__...").
+    Même échec quand l'état est un dict dont __setstate__ ne garde pas les clés. [x, G(x)] marche.
+    Piste : à la lecture, garder l'état remis à __setstate__ et y suivre ces chemins ; format inchangé.

@@ -838,3 +838,16 @@ def test_index_cles_a_barre_echangees_crie(tmp_path):
         f.write(neuf)
     with pytest.raises(indexation.IndexDecale):
         serializejson.load(chemin, path="root['b/bb']")
+
+
+def test_tranche_chargee_une_seule_fois(tmp_path):
+    # deux renvois vers une même tranche rendaient deux copies de l'objet
+    commun = {"n": [1] * 40}
+    premier = {"p": [commun], "q": [commun, 2]}
+    chemin = str(tmp_path / "a.json")
+    serializejson.dump(
+        [premier, {"x": premier["p"], "y": premier["q"], "z": [0] * 90}],
+        chemin, index="sidecar", index_threshold=130)
+    serializejson.wait_writes()
+    lu = serializejson.load(chemin, path="root[1]")
+    assert lu["x"][0] == commun and lu["y"][0] is lu["x"][0]

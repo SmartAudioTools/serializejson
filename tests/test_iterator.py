@@ -1,6 +1,7 @@
 ﻿import gc
 import os
 import time
+import weakref
 
 import pytest
 
@@ -90,8 +91,7 @@ def test_iterator_abandon_ne_fuit_pas(tmp_path, monkeypatch):
     assert next(iterateur) == 1  # fil engagé
     avance = decodeur._avance
     fichier = avance.file_iter
-    del iterateur, decodeur
-    gc.collect()
+    del iterateur, decodeur     # sans gc.collect() : plus de cycle (API-21)
     avance.fil.join(5.0)
     assert not avance.fil.is_alive()
     assert fichier.closed
@@ -99,10 +99,7 @@ def test_iterator_abandon_ne_fuit_pas(tmp_path, monkeypatch):
 
 def test_iterator_erreur_maillon(tmp_path, monkeypatch):
     # un maillon en erreur (classe non autorisée) lève chez l'appelant à SA
-    # place dans la séquence — même sémantique que la voie directe d'avant
-    # la lecture d'avance, y compris sa limite : le parse avorté laisse le
-    # lecteur borné sur une frontière vide, l'itération s'arrête ensuite
-    # (vérifié identique sans le fil)
+    # place dans la séquence, et l'itération reprend au suivant (API-19)
     monkeypatch.setattr(serializejson, "_SEUIL_LECTURE_AVANCE", 0.0)
     path = tmp_path / "liste.json"
     path.write_bytes(
@@ -115,10 +112,88 @@ def test_iterator_erreur_maillon(tmp_path, monkeypatch):
     assert next(iterateur) == 2  # fil engagé : l'erreur arrive par le fil
     with pytest.raises(TypeError):
         next(iterateur)
+    assert next(iterateur) == 3
     with pytest.raises(StopIteration):
         next(iterateur)
     avance = decodeur._avance
     assert avance is None or not avance.fil.is_alive()
+
+
+FAUTIF = b'{"__class__": "collections.Counter", "__init__": [[1, 2]]}'
+
+
+def _deroule(iterateur):
+    recu = []
+    while True:
+        try:
+            recu.append(next(iterateur))
+        except StopIteration:
+            return recu
+        except TypeError:
+            recu.append("erreur")
+
+
+@pytest.mark.parametrize("seuil", [0.0, float("inf")], ids=["fil", "direct"])
+@pytest.mark.parametrize("chunk", [7, 65536])
+def test_iterator_reprend_apres_erreurs(tmp_path, monkeypatch, seuil, chunk):
+    # API-19 : plusieurs éléments refusés, dont le premier, deux à la suite et
+    # le dernier ; ce qui suit l'erreur dans l'élément fautif est sauté
+    monkeypatch.setattr(serializejson, "_SEUIL_LECTURE_AVANCE", seuil)
+    path = tmp_path / "liste.json"
+    long = b"[" + FAUTIF + b', "],[}", [1, {"a": [2]}], "' + b"x" * 300 + b'"]'
+    path.write_bytes(b"[" + b",\n".join(
+        [FAUTIF, b"1", long, FAUTIF, b'"b"', b"[3]", FAUTIF]) + b"]")
+    decodeur = serializejson.Decoder(str(path), chunk_size=chunk)
+    assert _deroule(iter(decodeur)) == [
+        "erreur", 1, "erreur", "erreur", "b", [3], "erreur"]
+
+
+@pytest.mark.parametrize("seuil", [0.0, float("inf")], ids=["fil", "direct"])
+def test_iterator_ref_apres_erreur(tmp_path, monkeypatch, seuil):
+    # le rang des éléments reste juste après une erreur : « root[2] » est bien
+    # le troisième élément du document
+    monkeypatch.setattr(serializejson, "_SEUIL_LECTURE_AVANCE", seuil)
+    path = tmp_path / "liste.json"
+    path.write_bytes(b"[1," + FAUTIF + b',[7, 8],[{"$ref": "root[3][1]"}, [9]]]')
+    recu = _deroule(iter(serializejson.Decoder(str(path))))
+    assert recu == [1, "erreur", [7, 8], [[9], [9]]]
+    assert recu[3][0] is recu[3][1]
+
+
+@pytest.mark.parametrize("usage", ["neuf", "iter", "next", "loads"])
+def test_decodeur_meurt_sans_ramasse_miettes(tmp_path, usage):
+    # API-21 : aucun cycle ne retient le décodeur (ni donc son fichier)
+    path = tmp_path / "liste.json"
+    _ecrit_liste(path, list(range(6)))
+    gc.collect()
+    gc.disable()
+    try:
+        decodeur = serializejson.Decoder(str(path))
+        if usage == "iter":
+            iter(decodeur)
+        elif usage == "next":
+            next(iter(decodeur))
+        elif usage == "loads":
+            decodeur.loads('{"a": [1]}')
+        temoin = weakref.ref(decodeur)
+        del decodeur
+        assert temoin() is None
+    finally:
+        gc.enable()
+
+
+def test_numpy_array_from_list_sans_cycle():
+    numpy = pytest.importorskip("numpy")
+    decodeur = serializejson.Decoder(numpy_array_from_list=True)
+    lu = decodeur.loads('{"a": [1, 2, 3], "b": ["x", 1]}')
+    assert isinstance(lu["a"], numpy.ndarray) and lu["a"].tolist() == [1, 2, 3]
+    temoin = weakref.ref(decodeur)
+    gc.disable()
+    try:
+        del decodeur
+        assert temoin() is None
+    finally:
+        gc.enable()
 
 
 def test_iterator_reiteration(tmp_path, monkeypatch):

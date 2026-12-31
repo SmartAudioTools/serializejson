@@ -448,3 +448,68 @@ def test_racine_garde_ses_autres_attributs(classe, neuve, rehydrate):
         assert o.enfant is enfant
     if rehydrate:
         assert o.cache == "vif"
+
+
+class Simple:
+    pass
+
+
+class SimpleDerivee(Simple):
+    pass
+
+
+class ParInitDerivee(ParInit):
+    pass
+
+
+@pytest.mark.parametrize("updatables", [None, [ParInit, Simple]])
+def test_obj_d_une_autre_classe_refuse(updatables):
+    # [DAT-42] obj était rendu, inchangé ou mêlé des attributs du document
+    a_argument = ParInit(1)
+    a_argument.enfant = None
+    options = dict(authorized_classes=[ParInit, Simple], updatables_classes=updatables)
+    for objet, nom in ((a_argument, "ParInit"), (Simple(), "Simple")):
+        objet.e = 5
+        for vivant in ([0], {}, 3, Enfant(), ParNew(1)):
+            avant = dict(getattr(vivant, "__dict__", ()))
+            with pytest.raises(TypeError) as erreur:
+                serializejson.loads(serializejson.dumps(objet), obj=vivant, **options)
+            assert "." + nom + "'" in str(erreur.value)
+            assert type(vivant).__name__ + "'" in str(erreur.value)
+            assert dict(getattr(vivant, "__dict__", ())) == avant
+
+
+def test_obj_d_une_classe_derivee_mis_a_jour():
+    simple = Simple()
+    simple.a = 1
+    vivant = SimpleDerivee()
+    vivant.b = 2
+    o = serializejson.loads(serializejson.dumps(simple), obj=vivant,
+                            authorized_classes=[Simple])
+    assert o is vivant and vars(o) == {"a": 1, "b": 2}
+    source = ParInit(1)
+    source.enfant = 4
+    texte = serializejson.dumps(source)
+    vivant = ParInitDerivee(3)
+    o = serializejson.loads(texte, obj=vivant, authorized_classes=[ParInit])
+    assert o is vivant and vars(o) == {"_v": 1, "enfant": 4}
+
+
+class Fabrique:
+    def __new__(cls):
+        return object.__new__(Produit)
+
+
+class Produit:
+    def __reduce__(self):
+        return Fabrique, (), {"x": self.x}
+
+
+@pytest.mark.parametrize("rehydrate", [True, False])
+def test_obj_dont_reduce_nomme_une_fabrique(rehydrate):
+    source, vivant = Produit(), Produit()
+    source.x, vivant.x = 1, 2
+    relu = serializejson.loads(
+        serializejson.dumps(source), obj=vivant,
+        authorized_classes=[Fabrique, Produit], rehydrate=rehydrate)
+    assert type(relu) is Produit and relu.x == 1

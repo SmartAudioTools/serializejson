@@ -353,7 +353,7 @@ def _resolveur(decodeur, charge_externe):
             if isinstance(cible, str) and cible.startswith(HORS):
                 externes[id(marqueur)] = charge_externe(cible[len(HORS):])
         if externes:
-            _replace_ref_placeholders(loaded, externes)
+            loaded = _replace_ref_placeholders(loaded, externes)
         return original(decodeur, loaded, externes)
 
     return resolve
@@ -477,16 +477,27 @@ def charge(fichier, chemin_objet, fabrique_decodeur, index=None):
     en_cours = set()
 
     def charge_chemin(cible):
-        if cible in charges:
-            return charges[cible]
-        if cible in en_cours:
-            raise Circulaire(cible)
         for prefixe, reste in prefixes(cible):
             if prefixe in entrees:
                 break
         else:
             raise KeyError("%s not found in the index of %s"
                            % (cible, fichier))
+        # une tranche ne se charge qu'une fois : deux chemins vers le même
+        # conteneur (signal et slot d'un objet) rendent le même objet
+        if prefixe in charges:
+            objet = charges[prefixe]
+        else:
+            objet = charges[prefixe] = charge_tranche(prefixe)
+        if reste:
+            objet = rapidjson._resolve_ref_path("root" + reste, objet)
+            if objet is None:
+                raise KeyError("%s not found in %s" % (cible, fichier))
+        return objet
+
+    def charge_tranche(prefixe):
+        if prefixe in en_cours:
+            raise Circulaire(prefixe)
         debut, fin = entrees[prefixe]
         # SEC-9 : un index lu du disque n'est pas cru sur parole — des bornes
         # hors du fichier ou inversées (f.read d'un compte négatif lit TOUT
@@ -495,7 +506,7 @@ def charge(fichier, chemin_objet, fabrique_decodeur, index=None):
                 or not 0 <= debut < fin <= taille):
             raise IndexDecale("%s: the index of %s points outside the file"
                               % (prefixe, fichier))
-        en_cours.add(cible)
+        en_cours.add(prefixe)
         try:
             f.seek(debut)
             tranche = f.read(fin - debut)
@@ -520,15 +531,9 @@ def charge(fichier, chemin_objet, fabrique_decodeur, index=None):
                                                           charge_chemin)
             else:
                 decodeur = fabrique_decodeur()
-            objet = decodeur.loads(tranche)
+            return decodeur.loads(tranche)
         finally:
-            en_cours.discard(cible)
-        if reste:
-            objet = rapidjson._resolve_ref_path("root" + reste, objet)
-            if objet is None:
-                raise KeyError("%s not found in %s" % (cible, fichier))
-        charges[cible] = objet
-        return objet
+            en_cours.discard(prefixe)
 
     with open(fichier, "rb") as f:
         taille = os.fstat(f.fileno()).st_size

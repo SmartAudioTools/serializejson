@@ -2429,6 +2429,15 @@ struct PyHandler {
                     PyErr_Clear();
                 else if (decoderConstruct == Py_None)
                     Py_CLEAR(decoderConstruct);
+                else if (PyUnicode_Check(decoderConstruct)) {
+                    // nom de méthode : la méthode liée, gardée par le
+                    // décodeur, ferait un cycle [API-21]
+                    PyObject* nom = decoderConstruct;
+                    decoderConstruct = PyObject_GetAttr(decoder, nom);
+                    Py_DECREF(nom);
+                    if (decoderConstruct == nullptr)
+                        PyErr_Clear();
+                }
                 if (decoderConstruct != nullptr && decodeClassPlanFn != nullptr) {
                     rehydrateOn = true;
                     liveRoot = PyObject_GetAttr(decoder, live_root_name);
@@ -3606,9 +3615,16 @@ struct PyHandler {
             Py_DECREF(cles);
             return nullptr;
         }
-        if (plan == Py_None || tilde || !rehydrateEnC) {
+        PyTypeObject* cls = plan == Py_None ? nullptr
+            : PyType_Check(plan) ? (PyTypeObject*) plan
+            : (PyTypeObject*) PyTuple_GET_ITEM(plan, 0);
+        bool racine = cles != nullptr && ancetre == nullptr
+            && PyList_GET_SIZE(cles) == 0;
+        if (cls == nullptr || tilde || !rehydrateEnC
+            || (racine && liveRoot != nullptr && Py_TYPE(liveRoot) != cls)) {
             // voie python : classe sans plan (constructors, non autorisée,
-            // setters...), lecteur virtuel '~', ou updatables_classes
+            // setters...), lecteur virtuel '~', updatables_classes, ou obj=
+            // d'une autre classe (dérivée acceptée, sinon erreur) [DAT-42]
             PyObject* res = PyObject_CallFunction(
                 decoderConstruct, "OOiOO", classe,
                 args != nullptr ? args : Py_None, slot,
@@ -3619,22 +3635,18 @@ struct PyHandler {
                 Py_CLEAR(res);
             return res;
         }
-        PyTypeObject* cls = PyType_Check(plan)
-            ? (PyTypeObject*) plan
-            : (PyTypeObject*) PyTuple_GET_ITEM(plan, 0);
         PyObject* inst = nullptr;
         if (cles != nullptr) {
-            if (ancetre == nullptr && PyList_GET_SIZE(cles) == 0) {
+            if (racine) {
                 // la racine : l'objet obj= est adopté, _reconcile lui
                 // applique les arguments du document s'ils diffèrent
                 inst = liveRoot;
                 Py_XINCREF(inst);
-                int plein = inst == nullptr || Py_TYPE(inst) != cls
-                    ? 0 : SjConteneurPlein(inst);
+                int plein = inst == nullptr ? 0 : SjConteneurPlein(inst);
                 if (plein != 0)
                     Py_CLEAR(inst);
                 if (plein < 0
-                    || (inst != nullptr && Py_TYPE(inst) == cls
+                    || (inst != nullptr
                         && !SjReconcilie(&inst, args, slot))) {
                     Py_DECREF(cles);
                     return nullptr;
@@ -11668,6 +11680,17 @@ do_fd_encode(PyObject* value, int fd, size_t chunkSize, bool bloquant,
             result = app != nullptr ? DUMP_INTERNAL_CALL_SANS_VIDAGE
                                     : DUMP_INTERNAL_CALL;
         }
+        if (ecrivain->herite()) {
+            // DAT-27 : un __reduce__ a appelé os.fork(), et voici l'enfant.
+            // Le fichier et ses fils sont au parent : ni écrire, ni toucher
+            // à l'index (l'encodeur l'a lâché au fork), ni détruire
+            Py_CLEAR(result);
+            if (!PyErr_Occurred())
+                PyErr_SetString(PyExc_RuntimeError,
+                                "os.fork() while serializing: the parent"
+                                " process is writing this file");
+            return nullptr;
+        }
         if (app != nullptr) {
             // les entrées repartent chez l'encodeur, même après un échec : ce
             // qui a été relevé du maillon raté ne vaut rien, mais le fichier
@@ -11837,6 +11860,26 @@ sj_exception_cpp(const std::exception* e)
 
 static PyObject*
 encoder_call_corps(PyObject* self, PyObject* args, PyObject* kwargs);
+
+// Flux où un append est en train d'écrire son élément (sous GIL) : le code
+// python de l'élément (__reduce__…) n'a pas à y écrire autre chose [DAT-27]
+static std::vector<PyObject*> sj_flux_occupes;
+
+struct SjFluxOccupe {
+    PyObject* flux = nullptr;
+    void prend(PyObject* f) {
+        sj_flux_occupes.push_back(f);
+        flux = f;
+    }
+    ~SjFluxOccupe() {
+        if (flux == nullptr)
+            return;
+        auto ou = std::find(sj_flux_occupes.begin(), sj_flux_occupes.end(),
+                            flux);
+        if (ou != sj_flux_occupes.end())    // vidé dans l'enfant d'un fork
+            sj_flux_occupes.erase(ou);
+    }
+};
 
 static PyObject*
 encoder_call(PyObject* self, PyObject* args, PyObject* kwargs)
@@ -12055,6 +12098,29 @@ encoder_call_corps(PyObject* self, PyObject* args, PyObject* kwargs)
     // __call__ Python : obj, fp=None, return_bytes=None)
     if (fp != nullptr && fp != Py_None)
         stream = fp;
+    SjFluxOccupe occupe, enveloppe;
+    if (stream != nullptr && stream != Py_None) {
+        if (!sj_flux_occupes.empty()
+                && std::find(sj_flux_occupes.begin(), sj_flux_occupes.end(),
+                             stream) != sj_flux_occupes.end()) {
+            PyErr_SetString(PyExc_RuntimeError,
+                            "this file is still being written by append:"
+                            " use another file");
+            return nullptr;
+        }
+        if (appendOu != nullptr) {
+            occupe.prend(stream);
+            // append indenté dans un flux sans descripteur : c'est le flux de
+            // l'appelant, sous l'enveloppe, qui est pris
+            if (strcmp(Py_TYPE(stream)->tp_name, "_AppendIndenter") == 0) {
+                PyObject* dessous = PyObject_GetAttrString(stream, "_fp");
+                if (dessous == nullptr)
+                    return nullptr;
+                enveloppe.prend(dessous);
+                Py_DECREF(dessous);     // tenu par l'enveloppe
+            }
+        }
+    }
 
     // return_bytes par appel (dumps()/dumpb()) : prime sur celui du
     // constructeur
@@ -13667,6 +13733,7 @@ static void
 sj_apres_fork_enfant()
 {
     enVolApresFork();
+    sj_flux_occupes.clear();
 }
 #endif
 

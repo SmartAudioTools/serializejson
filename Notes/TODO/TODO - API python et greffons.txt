@@ -103,17 +103,20 @@ urgence avec les items par ordre décroissant d'urgence ».
     À couvrir : append en échec, index après arrêt brutal, compression différée, flux non repositionnable, wasm,
     lecture pendant l'écriture (4 json invalides vus au prototype). Docstring d'append fausse aujourd'hui.
 
-[A FAIRE - 30/12/2026] Itération abandonnée pendant une lecture d'avance : fil et fichier ouverts jusqu'au gc suivant [API-21]
+[FAIT W13 - 31/12/2026] Itération abandonnée pendant une lecture d'avance : fil et fichier ouverts jusqu'au gc suivant [API-21]
+    Voir Notes/DONE/2026-12-31 - Erreurs signalees et ecritures imbriquees.md.
     Trouvé par W13 (échec isolé de test_iterator_abandon_ne_fuit_pas en 3.14 sous charge), exécuté, préexistant. Le
     décodeur est dans un cycle : si le fil décode pendant le gc.collect(), il y échappe et attend le ramassage suivant.
     1 fois sur 1465 sans forcer, 20 sur 20 en ralentissant le décodage. Piste : rompre le cycle décodeur / itération.
 
-[A FAIRE - 30/12/2026] Itération : arrêt après une erreur de lecture d'un élément [API-19]
+[FAIT W13 - 31/12/2026] Itération : arrêt après une erreur de lecture d'un élément [API-19]
+    Voir Notes/DONE/2026-12-31 - Erreurs signalees et ecritures imbriquees.md.
     Trouvé à la relecture d'API-18 (W13), exécuté, préexistant. Après un constructeur en erreur ou une classe non
     autorisée, le next() suivant lève StopIteration : qui capte l'erreur et continue perd les éléments restants sans le
     savoir. Piste : reprendre à l'élément suivant, ou relever la même erreur.
 
-[A FAIRE - 30/12/2026] load(Path, iterator=True) refusé [API-22]
+[FAIT W13 - 31/12/2026] load(Path, iterator=True) refusé [API-22]
+    Voir Notes/DONE/2026-12-31 - Erreurs signalees et ecritures imbriquees.md.
     Trouvé par W13 en écrivant un test, exécuté, préexistant. « not yet able to load_iter on <class PosixPath> » ; avec
     str(chemin), ou sans iterator, la lecture marche.
 
@@ -135,6 +138,12 @@ urgence avec les items par ordre décroissant d'urgence ».
     Trouvé à la relecture d'API-23, très improbable ; reproduit par une panne provoquée. L'exception laisse `dernier` levé dans WriterThread :
     le maillon est décompté deux fois. Piste : le remettre à faux dans le rattrapage.
 
-[A FAIRE] Encoder.append, fichier ouvert en "ab" : l'ajout qui suit une erreur de sérialisation échoue [API-27]
+[FAIT W13 - 31/12/2026] Encoder.append, fichier ouvert en "ab" : l'ajout qui suit une erreur de sérialisation échoue [API-27]
+    Voir Notes/DONE/2026-12-31 - Erreurs signalees et ecritures imbriquees.md.
     Trouvé à la relecture du lot D (31/12/2026), exécuté, déjà présent avant ce lot. La liste est bien réparée, mais
     l'append suivant lève io.UnsupportedOperation: read (_open_for_append). En "a+b", tout est correct.
+
+[A FAIRE - 31/12/2026] Itération : une JSONDecodeError levée par un constructeur est prise pour un défaut du fichier [API-28]
+    Trouvé par le Superviseur, exécuté (3.13), préexistant (même résultat sur 3acb4d9), reste d'API-19 : un constructeur
+    qui lève lui-même rapidjson.JSONDecodeError (son __init__ appelle loads("{")) donne « malformed json list
+    (element 1) », puis StopIteration : les éléments suivants sont perdus.
