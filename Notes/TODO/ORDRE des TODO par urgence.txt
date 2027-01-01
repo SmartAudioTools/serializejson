@@ -28,7 +28,6 @@ fausse > défaut atteint par l'API usuelle > robustesse rare > outillage > propr
 6. Données fausses dans des cas moins courants
    DAT-46  dict rendu par __getstate__ et tenu ailleurs : partage perdu (décision de format)
    DAT-50  __setstate__ copie une liste ancêtre pendant qu'un objet englobant est ouvert : enveloppe brute dans la copie
-   API-32  itération : « } » orpheline acceptée
    API-25  mise en page différente entre append et dump (cosmétique)
    DAT-4   numpy ordre d'octets inverse
    DAT-11  dump tronque l'original avant de sérialiser

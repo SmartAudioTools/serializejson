@@ -191,6 +191,9 @@ Unreleased
   does not change
 * fix: ``dumps`` of PyQt6 and PyQt5 values (``QPoint``, ``QSize``, ``QColor``...)
   raised ``AttributeError``
+* fix: iterating over a file (``Decoder(path)``, ``load(..., iterator=True)``)
+  refuses a ``}`` without its ``{`` and a backslash outside a string, as
+  ``load`` does; the elements after them could be lost without an error
 
 Version 0.4.0
 -------------

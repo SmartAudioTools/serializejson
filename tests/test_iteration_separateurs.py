@@ -97,3 +97,39 @@ def test_elements_pris_par_l_index(tmp_path, chunk_size):
 def test_suite_de_documents_toujours_lue(tmp_path):
     lus, erreur = _itere(tmp_path / "f.json", '{"a":1}\n{"a":2}\n3\n')
     assert erreur is None and lus == [{"a": 1}, {"a": 2}, 3]
+
+
+# « } » sans « { » et antislash hors d'une chaîne : avalés sans erreur [API-32]
+@pytest.mark.parametrize("chunk_size", [4, 5, 6, 7, 65536])
+@pytest.mark.parametrize(
+    "texte",
+    [
+        "[ } ]",
+        "[}]",
+        "[}\n1\n]",
+        "[1,{} } ]",
+        "[1,{}}]",
+        "[1,}]",
+        "[1 } , {}]",
+        "[[1}]]",
+        "[[1}],2]",
+        "[{}, \\\\ ]",
+        "[1,\\]",
+        '[{},"\\\\,"\\\\"]',
+        '["\\\\\\"} , [1 , [2]] , "\\\\\\"" , "" , [1 , [2]] , -2500.0]',
+        '[{}, -2500.0, {}, ""\\"\\""]',
+        '[{}, ""\\\\\\"\\\\\\""]',
+    ],
+)
+def test_caractere_orphelin_refuse(tmp_path, texte, chunk_size):
+    with pytest.raises(ValueError):
+        json.loads(texte)
+    lus, erreur = _itere(tmp_path / "f.json", texte, chunk_size)
+    assert erreur is not None, lus
+
+
+@pytest.mark.parametrize("chunk_size", [4, 5, 7, 65536])
+def test_accolades_et_antislash_dans_les_chaines(tmp_path, chunk_size):
+    donnees = ["}", "\\", '\\"}', {"}": "{"}, [{"\\": "}{"}], {}, [{}], "]"]
+    lus, erreur = _itere(tmp_path / "f.json", json.dumps(donnees), chunk_size)
+    assert erreur is None and lus == donnees

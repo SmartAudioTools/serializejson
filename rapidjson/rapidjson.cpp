@@ -13658,6 +13658,11 @@ sj_scan_appended(PyObject* Py_UNUSED(module), PyObject* args)
                     in_quotes = 0;
                     check = 1;
                 }
+            } else if (ch == '\\' || (ch == '}' && in_curlys == 0)) {
+                // [API-32] jamais valide ici : rendu comme une valeur simple,
+                // que l'analyseur refuse. « } » faisait passer le compte à -1,
+                // plus rien ne se fermait et la suite était avalée
+                in_simple = 1;
             } else if (ch == '"') {
                 in_quotes = 1;
                 in_object = 1;
