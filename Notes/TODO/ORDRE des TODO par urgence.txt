@@ -30,4 +30,3 @@ fausse > défaut atteint par l'API usuelle > robustesse rare > outillage > propr
 7. Fils et mémoire : FAIT
 9. Publication et documentation : FAIT
 10. Fond de cale
-   API-9   mineurs python

@@ -314,6 +314,11 @@ urgence avec les items par ordre décroissant d'urgence ».
 [A FAIRE] Copie d'un ancêtre par un constructeur : restes de DAT-54 à DAT-56 [DAT-57]
     Trouvé par W13 (fuzz52), exécuté (3.13), préexistant, en silence : marqueur ou enveloppe brute dans la copie.
     1. "__init__" dont la valeur est directement un objet au lieu d'une liste, et dont le constructeur copie l'ancêtre :
-       3 lectures sur 8000 graphes. 2. dotdict=True : 12 lectures sur 8000 graphes. Cause non cherchée. Basse urgence.
+       3 lectures sur 8000 graphes. 2. Copie d'une liste qui contient un ANCÊTRE encore ouvert, avec ou sans dotdict
+       (6 à 12 lectures sur 8000). Cause (W13, 01/01/2027) : DAT-54 sort du parent l'enveloppe en construction, pas celles
+       de ses ancêtres ouverts. Cas minimal, classe K(l, m) qui garde list(l), document {"w": [K(1, K($ref root.w,
+       ["a", $ref root.w[0].__init__[1]]))]} sous un objet E : la copie tient un dict brut, vide si rehydrate=False, au
+       lieu d'être vide. Correctif écarté : retirer puis remettre à leur rang toutes les enveloppes ouvertes, en C et en
+       python ; trop de risque pour la fréquence. Script : serializejson_essais/equipe/w13/v57.py. Basse urgence.
     3. Itération (Decoder(chemin)) : la copie faite par un constructeur qui relit avec le même décodeur garde un
        {"$ref"} brut (relecteur, exécuté ; levait AttributeError avant DAT-56).

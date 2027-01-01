@@ -35,7 +35,7 @@ urgence avec les items par ordre décroissant d'urgence ».
     Reste : sous 3.16, un document ancien ["u", texte] lèvera ValueError à la lecture (array.array refuse
     'u') ; le relire en 'w' demanderait un constructeur de repli pour "array.array" [API-11].
 
-[FAIT W8 29/12/2026, en partie] Mineurs python relevés à la lecture [API-9]
+[FAIT W8 29/12/2026, reste fait sous API-12, vérifié W13 01/01/2027] Mineurs python relevés à la lecture [API-9]
     tools.py : getters/setters/properties en dict -> TypeError (1650-1709) ; popitem(attribut) 622 ; %s non substitué
     1427/1479/1487 ; except: nus (tools 24, 1250, 1310, 1637 ; builtins 195 ; __init__ 2023). Greffon Qt : QIcon.__eq__
     faux à tailles multiples ; remove = "brush" chaîne ; sys.argv écrit ; assert ok sous -O ; QBitmap.fromData non
