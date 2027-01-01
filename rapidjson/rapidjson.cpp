@@ -3926,7 +3926,9 @@ struct PyHandler {
     // condition si le json n'a pas d'arguments, sinon si Decoder._reconcile
     // accepte (arguments égaux, ou différences applicables par nom)
     PyObject* SjConstruit(size_t niveau, bool insere, PyObject* classe,
-                          PyObject* args, int slot, bool* fresh = nullptr) {
+                          PyObject* args, int slot, size_t& sorties,
+                          bool* fresh = nullptr,
+                          PyObject* fermee = nullptr) {
         Py_ssize_t n;
         const char* s = PyUnicode_AsUTF8AndSize(classe, &n);
         if (s == nullptr)
@@ -3949,6 +3951,15 @@ struct PyHandler {
         PyObject* cles = SjChaine(niveau, insere, &ancetre, &tilde);
         if (cles != nullptr && !SjAdoptes()) {
             Py_DECREF(cles);
+            return nullptr;
+        }
+        // [DAT-51] après SjChaine, qui lit les positions. `fermee` :
+        // l'enveloppe de l'objet, si son niveau est déjà dépilé
+        if (renvoiSuivi && PeutTenirListe(args)
+            && !((fermee == nullptr || !ListeVersee()
+                  || DetacheDuParent(fermee))
+                 && SortEnglobantes(sorties))) {
+            Py_XDECREF(cles);
             return nullptr;
         }
         PyTypeObject* cls = plan == Py_None ? nullptr
@@ -4075,11 +4086,18 @@ struct PyHandler {
                     return true;   // autre clé : forme inconnue
             }
         }
+        size_t sorties = 0;
         PyObject* inst = SjConstruit(stack.size() - 1, current.object != nullptr,
-                                     classe, args, slot,
+                                     classe, args, slot, sorties,
                                      &current.envFresh);
+        if (inst == nullptr && PyErr_Occurred())
+            return false;
+        if (sorties != 0 && !RemetEnglobantes(sorties)) {
+            Py_XDECREF(inst);
+            return false;
+        }
         if (inst == nullptr)
-            return !PyErr_Occurred();
+            return true;
         if (current.envState == 0) {
             int rc = PyDict_SetItem(current.object, class_key_name, inst);
             Py_DECREF(inst);
@@ -5311,7 +5329,7 @@ struct PyHandler {
                 direct = SjConstruit(stack.size() - 1,
                                      ctx_ref.object != nullptr,
                                      ctx_ref.envClass, ctx_ref.envArgs,
-                                     ctx_ref.envSlot);
+                                     ctx_ref.envSlot, sorties);
             if (direct != nullptr) {
                 if (argsEnCours != nullptr && !GardeArgs(direct)) {
                     Py_DECREF(direct);
@@ -5399,7 +5417,8 @@ struct PyHandler {
                 }
                 if (PyDict_GET_SIZE(mapping) == 1 || args != nullptr) {
                     replacement = SjConstruit(stack.size(), true, classe,
-                                              args, slot);
+                                              args, slot, sorties, nullptr,
+                                              mapping);
                     if (replacement == nullptr && PyErr_Occurred()) {
                         Py_DECREF(mapping);
                         return false;
@@ -5542,7 +5561,10 @@ struct PyHandler {
                             ? PyList_AsTuple(init_list)
                             : PyTuple_Pack(1, init_list);
                         Py_DECREF(init_list);
-                        if (ctor_args == nullptr) {
+                        if (ctor_args == nullptr
+                            || (renvoiSuivi && PeutTenirListe(ctor_args)
+                                && !SortEnglobantes(sorties))) {
+                            Py_XDECREF(ctor_args);
                             Py_DECREF(mapping);
                             return false;
                         }
@@ -5786,8 +5808,28 @@ struct PyHandler {
         return true;
     }
 
+    // [DAT-51] un constructeur dont tous les arguments sont des scalaires ne
+    // peut pas copier une liste ancêtre : rien à sortir
+    static bool EstScalaire(PyObject* o) {
+        return PyUnicode_CheckExact(o) || PyLong_CheckExact(o)
+            || PyFloat_CheckExact(o) || PyBool_Check(o) || o == Py_None;
+    }
+    static bool PeutTenirListe(PyObject* args) {
+        if (args == nullptr)
+            return false;
+        if (PyList_CheckExact(args) || PyTuple_CheckExact(args)) {
+            PyObject** items = PySequence_Fast_ITEMS(args);
+            for (Py_ssize_t i = PySequence_Fast_GET_SIZE(args); i-- > 0;)
+                if (!EstScalaire(items[i]))
+                    return true;
+            return false;
+        }
+        return !EstScalaire(args);
+    }
+
     // [DAT-50] les objets englobants, encore ouverts, sortent eux aussi de
-    // leurs listes le temps d'un __setstate__ : il pouvait copier une liste où
+    // leurs listes le temps d'un __setstate__ ou d'un
+    // constructeur : il pouvait copier une liste où
     // leur enveloppe ne serait jamais remplacée. Remises aussitôt après, à la
     // fin : les renvois suivants les traversent
     bool SortEnglobantes(size_t& sorties) {
@@ -5797,8 +5839,10 @@ struct PyHandler {
             HandlerContext& ctx = stack[i];
             HandlerContext& parent = stack[i - 1];
             if (parent.isObject || parent.differe || !ctx.isObject
-                || ctx.object == nullptr || !PyDict_CheckExact(ctx.object)
-                || PyDict_GetItem(ctx.object, class_key_name) == nullptr)
+                || ctx.sortie || ctx.object == nullptr
+                || !PyDict_CheckExact(ctx.object)
+                || (ctx.envState == 0
+                    && PyDict_GetItem(ctx.object, class_key_name) == nullptr))
                 continue;
             if (!SortDeLaListe(parent.object, ctx.object))
                 return false;

@@ -275,10 +275,22 @@ urgence avec les items par ordre décroissant d'urgence ».
     remettre (les renvois suivants les traversent) ; coût à mesurer.
     Voir Notes/DONE/2027-01-01 - Copie d une liste ancetre.md (limite : pop() sur une liste ancêtre).
 
-[A FAIRE] Un CONSTRUCTEUR copie une liste ancêtre encore ouverte : enveloppe brute dans la copie [DAT-51]
+[FAIT W13 - 01/01/2027] Un CONSTRUCTEUR copie une liste ancêtre encore ouverte : enveloppe brute dans la copie [DAT-51]
     Trouvé par le Superviseur (sonde sup30/constr.py), exécuté (3.13), préexistant (7461204), en silence. Reste de DAT-50.
     I.__init__(self, l) fait self.w = list(l), écrit par __reduce__ = (I, (l,)) ; l = [1, I(l), 2], ou I(l) dans un ou
     deux objets simples : dict brut dans 5 cas sur 6 (seul « direct, rehydrate=False » est juste).
     N.__new__(cls, l) avec __getnewargs__ : brut dans les 3 cas en rehydrate=True, juste en rehydrate=False.
     Cause probable (lue, non prouvée) : la voie du constructeur appelle la classe sans sortir les enveloppes ouvertes ;
     en réhydratation, la propre enveloppe de l'objet est encore dans la liste. Coût à mesurer avant de coder.
+    Voir Notes/DONE/2027-01-01 - Copie d une liste ancetre par un constructeur.md.
+
+[A FAIRE] loads(t, obj=vivant, rehydrate=False) : un constructeur qui copie une liste ancêtre y garde l'enveloppe brute [DAT-52]
+    Reste de DAT-51, trouvé par le relecteur de W13, exécuté (3.13), préexistant (d4c4293), en silence. P.__init__(self, l)
+    fait self.c = list(l) ; t = [1, {"__class__": "P", "__init__": [{"$ref": "root"}]}, 2] ; a = loads(t), puis
+    loads(t, obj=a, rehydrate=False) : c contient le dict {"__class__": ..., "__init__": ...}. Cause non cherchée.
+
+[A FAIRE] Objet qui se contient lui-même par ses ARGUMENTS de construction : TypeError peu clair à la lecture [DAT-53]
+    Trouvé par W13 (fuzz51), exécuté (3.13), préexistant, erreur visible. I.__reduce__ = (I, (liste,)), la liste contenant
+    un objet N dont l'argument est ce même I : dumps écrit "__new__": {"$ref": "root[0]"}, loads lève « N.__new__() got an
+    unexpected keyword argument '$ref' ». pickle lit ce document. 759 lectures sur 20 000 (10 000 graphes, deux modes).
+    L'objet n'existe pas encore quand le renvoi est lu : au minimum, un message qui le dise.

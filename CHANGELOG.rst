@@ -199,6 +199,8 @@ Unreleased
   being read around it. While it runs, these objects are out of the list, and
   are put back at its end: a ``pop()`` on that list takes the element before,
   and such a document may now raise an error when loaded
+* fix: same for a constructor (``__init__``, ``__new__``) that copies a list
+  containing its object; not yet fixed for ``loads(obj=..., rehydrate=False)``
 
 Version 0.4.0
 -------------
