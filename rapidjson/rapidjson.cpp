@@ -3844,6 +3844,12 @@ struct PyHandler {
     // construction par le plan de classe, mêmes formes que instance() :
     // __new__ (slot 1) ou pas d'__init__ -> tp_new sans __init__, sinon
     // cls(*liste) / cls(**dict) / cls(scalaire). NOUVELLE réf, nullptr = erreur
+    // même message dans _refuse_args_en_attente (python)
+    static constexpr const char* SJ_ARGS_EN_ATTENTE =
+        "cannot create %R: its constructor needs the object at \"%U\","
+        " which is not created yet (an object contained in its own constructor"
+        " arguments cannot be loaded)";
+
     static PyObject* SjInstancie(PyTypeObject* cls, PyObject* args, int slot) {
         PyObject* pos;
         PyObject* kw = nullptr;
@@ -3856,6 +3862,17 @@ struct PyHandler {
             pos = args;
             Py_INCREF(pos);
         } else if (PyDict_CheckExact(args)) {
+            if (PyDict_GET_SIZE(args) == 1) {
+                PyObject* ref = PyDict_GetItem(args, ref_key_name);
+                // RefEnAttente, dérivée de str : un renvoi pas encore suivi,
+                // pas des arguments nommés [DAT-53]
+                if (ref != nullptr && PyUnicode_Check(ref)
+                    && !PyUnicode_CheckExact(ref)) {
+                    PyErr_Format(PyExc_TypeError, SJ_ARGS_EN_ATTENTE,
+                                 (PyObject*) cls, ref);
+                    return nullptr;
+                }
+            }
             pos = empty_args_tuple;
             Py_INCREF(pos);
             kw = args;
@@ -3955,7 +3972,7 @@ struct PyHandler {
         }
         // [DAT-51] après SjChaine, qui lit les positions. `fermee` :
         // l'enveloppe de l'objet, si son niveau est déjà dépilé
-        if (renvoiSuivi && PeutTenirListe(args)
+        if (renvoiSuivi && args != nullptr && !SjArgsSansCible(args)
             && !((fermee == nullptr || !ListeVersee()
                   || DetacheDuParent(fermee))
                  && SortEnglobantes(sorties))) {
@@ -5562,7 +5579,7 @@ struct PyHandler {
                             : PyTuple_Pack(1, init_list);
                         Py_DECREF(init_list);
                         if (ctor_args == nullptr
-                            || (renvoiSuivi && PeutTenirListe(ctor_args)
+                            || (renvoiSuivi && !SjSuiteSimple(ctor_args)
                                 && !SortEnglobantes(sorties))) {
                             Py_XDECREF(ctor_args);
                             Py_DECREF(mapping);
@@ -5808,30 +5825,10 @@ struct PyHandler {
         return true;
     }
 
-    // [DAT-51] un constructeur dont tous les arguments sont des scalaires ne
-    // peut pas copier une liste ancêtre : rien à sortir
-    static bool EstScalaire(PyObject* o) {
-        return PyUnicode_CheckExact(o) || PyLong_CheckExact(o)
-            || PyFloat_CheckExact(o) || PyBool_Check(o) || o == Py_None;
-    }
-    static bool PeutTenirListe(PyObject* args) {
-        if (args == nullptr)
-            return false;
-        if (PyList_CheckExact(args) || PyTuple_CheckExact(args)) {
-            PyObject** items = PySequence_Fast_ITEMS(args);
-            for (Py_ssize_t i = PySequence_Fast_GET_SIZE(args); i-- > 0;)
-                if (!EstScalaire(items[i]))
-                    return true;
-            return false;
-        }
-        return !EstScalaire(args);
-    }
-
     // [DAT-50] les objets englobants, encore ouverts, sortent eux aussi de
-    // leurs listes le temps d'un __setstate__ ou d'un
-    // constructeur : il pouvait copier une liste où
-    // leur enveloppe ne serait jamais remplacée. Remises aussitôt après, à la
-    // fin : les renvois suivants les traversent
+    // leurs listes le temps d'un __setstate__ ou d'un constructeur : il
+    // pouvait copier une liste où leur enveloppe ne serait jamais remplacée.
+    // Remises aussitôt après, à la fin : les renvois suivants les traversent
     bool SortEnglobantes(size_t& sorties) {
         if (!renvoiSuivi)
             return true;
@@ -7339,6 +7336,14 @@ do_decode(PyObject* decoder, const char* jsonStr, Py_ssize_t jsonStrLen,
         return nullptr;
     } else if (PyErr_Occurred()) {
         // Catch possible error raised in associated stream operations
+        Py_XDECREF(handler.root);
+        return nullptr;
+    }
+
+    // des renvois suivis au vol : Decoder._maj remplit alors les listes au
+    // fur et à mesure [DAT-52]
+    if (handler.renvoiSuivi && handler.miseAJour
+        && PyObject_SetAttrString(decoder, "_avec_renvois", Py_True) < 0) {
         Py_XDECREF(handler.root);
         return nullptr;
     }

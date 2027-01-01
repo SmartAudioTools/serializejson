@@ -139,3 +139,16 @@ def test_mise_a_jour_d_un_objet_vivant():
     lu = lit(texte, obj=vivant)
     assert type(lu[1]) is Englobe and type(lu[1].f) is ParInit
     assert not any(isinstance(v, dict) for v in lu[1].f.copie)
+
+
+@pytest.mark.parametrize("vivant", ["vide", "meme"])
+@pytest.mark.parametrize("forme", FORMES)
+@pytest.mark.parametrize("classe", CLASSES[1:])
+def test_mise_a_jour(classe, forme, vivant):
+    """[DAT-52] avec obj=, rehydrate=False"""
+    texte = document(classe, forme)
+    obj = [] if vivant == "vide" else lit(texte)
+    lu = lit(texte, obj=obj, rehydrate=False)
+    assert lu is obj
+    assert not any(type(x) is dict for x in interieur(lu[1]).copie)
+    assert lu[3] is lu[1] and lu[2] == 2

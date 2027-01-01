@@ -27,8 +27,9 @@ fausse > défaut atteint par l'API usuelle > robustesse rare > outillage > propr
    PUB-2   tests de non-régression des bloquants
 6. Données fausses dans des cas moins courants
    DAT-46  dict rendu par __getstate__ et tenu ailleurs : partage perdu (décision de format)
-   DAT-52  obj= avec rehydrate=False : enveloppe brute dans la copie faite par un constructeur
-   DAT-53  objet contenu dans ses propres arguments : TypeError peu clair (erreur visible)
+   DAT-54  constructeur ou __setstate__ qui copie un dict ancêtre : enveloppe brute dans la copie
+   DAT-56  constructeur qui relit avec le même décodeur : renvois en attente perdus
+   DAT-55  constructeur qui copie une liste contenant son propre objet : {"$ref": ...} dans la copie
    API-25  mise en page différente entre append et dump (cosmétique)
    DAT-4   numpy ordre d'octets inverse
    DAT-11  dump tronque l'original avant de sérialiser

@@ -3236,6 +3236,7 @@ class Decoder(rapidjson.Decoder):
                     return live
         # construction sans état, par la voie classique (mêmes formes
         # d'arguments : liste, dict, scalaire déballé)
+        _refuse_args_en_attente(class_str, args)
         if args is not None and class_str in remove_add_braces:
             args = (args,)
         if slot == 1:
@@ -3520,11 +3521,13 @@ class Decoder(rapidjson.Decoder):
         self._noeuds_faits = {}    # {id(noeud): [noeud, résultat]}
         self._vivants_pris = {}    # {id: objet vivant déjà mis à jour}
         self._renvois_connus = {}  # {id(marqueur): noeud visé}
+        self._avec_renvois = False     # mis aussi par le C
         try:
             document = rapidjson.Decoder._decode(
                 self, json, chunk_size=self.chunk_size
             )
             if self.duplicates_to_replace:
+                self._avec_renvois = True
                 document = self._suit_renvois(document)
             loaded = self._maj(obj, document, racine=True)
             if self.duplicates_to_replace:
@@ -3536,6 +3539,7 @@ class Decoder(rapidjson.Decoder):
             del self._noeuds_faits
             del self._vivants_pris
             del self._renvois_connus
+            del self._avec_renvois
             self._updating = False
         return loaded
 
@@ -3552,11 +3556,35 @@ class Decoder(rapidjson.Decoder):
                 # éléments pas tous lus : suivi à la fin [DAT-26]
                 raise RenvoiAmbigu(inst)
         if isinstance(inst, str):
-            inst = dict_["__class__"] = self._inst_from_dict({
-                key: dict_[key]
-                for key in ("__class__", "__init__", "__new__")
-                if key in dict_
-            })
+            derniere = next(reversed(dict_))
+            args = dict_[derniere]
+            # le renvoi peut venir des arguments mêmes de l'objet : seuls ceux
+            # déjà lus lui sont passés, les suivants se perdaient [DAT-53]
+            ouverts = (not self._updating and type(args) in (list, dict)
+                       and derniere in ("__init__", "__new__"))
+            if ouverts:
+                lus = list(args.values() if type(args) is dict else args)
+                renvois = self.duplicates_to_replace
+            try:
+                objet = self._inst_from_dict({
+                    key: dict_[key]
+                    for key in ("__class__", "__init__", "__new__")
+                    if key in dict_
+                })
+            except Exception as erreur:
+                # classe non autorisée : son message dit quoi faire
+                if ouverts and inst in self._authorized_classes_strs:
+                    raise TypeError(_ARGS_INCOMPLETS % inst) from erreur
+                raise
+            if ouverts:
+                # marqueur sans place dans le document : il fait appeler
+                # _resolve_duplicates, où les arguments sont tous lus. La
+                # liste est reposée : le constructeur a pu lire avec ce
+                # même décodeur, ce qui la retire
+                renvois.append({"$ref": RefEnAttente("root"),
+                                _ARGS_LUS: (inst, args, lus)})
+                self.duplicates_to_replace = renvois
+            inst = dict_["__class__"] = objet
         return inst
 
     def _resolve_duplicates(self, loaded, externes={}):
@@ -3570,6 +3598,24 @@ class Decoder(rapidjson.Decoder):
         placeholders = dict(externes)
         # arguments écrits des objets construits, laissés par le C [DAT-30]
         arguments = self.__dict__.pop("_args_ecrits", None)
+        args_lus = [marqueur for marqueur in self.duplicates_to_replace
+                    if _ARGS_LUS in marqueur]
+        if args_lus:
+            for marqueur in args_lus:
+                class_str, args, lus = marqueur[_ARGS_LUS]
+                if type(args) is dict:
+                    args = list(args.values())
+                if len(args) != len(lus) or any(
+                        arg is not lu
+                        # dict fermé depuis, copié en dotdict
+                        and not (type(arg) is dotdict and type(lu) is dict)
+                        for arg, lu in zip(args, lus)):
+                    raise TypeError(_ARGS_INCOMPLETS % class_str)
+            self.duplicates_to_replace = [
+                marqueur for marqueur in self.duplicates_to_replace
+                if _ARGS_LUS not in marqueur]
+            if not placeholders and not self.duplicates_to_replace:
+                return loaded
         for placeholder in self.duplicates_to_replace:
             if id(placeholder) in externes:
                 continue
@@ -3706,6 +3752,8 @@ class Decoder(rapidjson.Decoder):
         if autorisee:
             for key in ("__init__", "__new__", "__items__"):
                 if key in inst:
+                    if key != "__items__":
+                        _refuse_args_en_attente(class_str, inst[key])
                     if (
                         self.numpy_array_from_list
                         and isinstance(inst[key], numpy.ndarray)
@@ -3780,25 +3828,38 @@ class Decoder(rapidjson.Decoder):
         type_noeud = type(noeud)
         if type_noeud is not dict and type_noeud is not list:
             return noeud
-        fait = self._noeuds_faits.get(id(noeud))
+        faits = self._noeuds_faits
+        fait = faits.get(id(noeud))
         if fait is not None:
             return fait[1] if len(fait) == 2 else self._noeud_en_cours(fait)
-        if id(vivant) in self._vivants_pris:
+        if vivant is not _ABSENT and id(vivant) in self._vivants_pris:
             vivant = _ABSENT      # partagé avant, distinct dans le document
         updatables = self.updatableClassStrs
         if type_noeud is list:
             if type(vivant) is list and (racine or "list" in updatables):
                 self._prend(noeud, vivant)
-                anciens = vivant[:]
-                vivant[:] = noeud
+                liste, anciens = vivant, vivant[:]
+            else:
+                faits[id(noeud)] = [noeud, noeud]
+                liste, anciens = noeud, ()
+            if self._avec_renvois:
+                # un renvoi peut donner cette liste à un constructeur qui la
+                # copie : il n'y trouve aucun noeud encore en dict [DAT-52]
+                valeurs = noeud[:]
+                liste.clear()
+                for i, valeur in enumerate(valeurs):
+                    liste.append(self._maj(
+                        anciens[i] if i < len(anciens) else _ABSENT, valeur))
+                return liste
+            if liste is noeud:
                 for i, valeur in enumerate(noeud):
-                    vivant[i] = self._maj(
-                        anciens[i] if i < len(anciens) else _ABSENT, valeur)
-                return vivant
-            self._noeuds_faits[id(noeud)] = [noeud, noeud]
+                    noeud[i] = self._maj(_ABSENT, valeur)
+                return noeud
+            vivant[:] = noeud
             for i, valeur in enumerate(noeud):
-                noeud[i] = self._maj(_ABSENT, valeur)
-            return noeud
+                vivant[i] = self._maj(
+                    anciens[i] if i < len(anciens) else _ABSENT, valeur)
+            return vivant
         class_str = noeud.get("__class__")
         if class_str is None:
             if type(noeud.get("$ref")) is RefEnAttente:
@@ -3811,8 +3872,12 @@ class Decoder(rapidjson.Decoder):
                     vivant[cle] = self._maj(vivant.get(cle, _ABSENT), valeur)
                 return vivant
             neuf = dotdict() if self.dotdict else noeud
-            self._noeuds_faits[id(noeud)] = [noeud, neuf]
-            for cle, valeur in noeud.items():
+            faits[id(noeud)] = [noeud, neuf]
+            valeurs = noeud
+            if self._avec_renvois and neuf is noeud:
+                valeurs = dict(noeud)    # comme pour une liste [DAT-52]
+                noeud.clear()
+            for cle, valeur in valeurs.items():
                 neuf[cle] = self._maj(_ABSENT, valeur)
             return neuf
         if (
@@ -5299,6 +5364,24 @@ class _UpdatableClasses(set):
 
 
 _ABSENT = object()
+
+_ARGS_LUS = object()     # clé d'un marqueur de Decoder._materialize
+_ARGS_INCOMPLETS = (
+    "cannot create '%s': it is contained in its own constructor arguments,"
+    " and was needed before they were all read")
+
+
+def _refuse_args_en_attente(class_str, args):
+    # un renvoi pas encore suivi, seul argument du constructeur, serait pris
+    # pour des arguments nommés ; même message que SJ_ARGS_EN_ATTENTE (C) [DAT-53]
+    if type(args) is dict and len(args) == 1:
+        ref = args.get("$ref")
+        if type(ref) is RefEnAttente:
+            raise TypeError(
+                "cannot create '%s': its constructor needs the object at"
+                ' "%s", which is not created yet (an object contained in its'
+                " own constructor arguments cannot be loaded)"
+                % (class_str, ref))
 _noms_arguments_cache = {}
 
 

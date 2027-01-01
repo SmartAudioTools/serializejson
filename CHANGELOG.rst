@@ -200,7 +200,10 @@ Unreleased
   are put back at its end: a ``pop()`` on that list takes the element before,
   and such a document may now raise an error when loaded
 * fix: same for a constructor (``__init__``, ``__new__``) that copies a list
-  containing its object; not yet fixed for ``loads(obj=..., rehydrate=False)``
+  containing its object, ``loads(obj=..., rehydrate=False)`` included
+* fix: an object contained in its own constructor arguments could silently lose
+  the arguments that follow when loaded; it now raises a ``TypeError`` naming
+  its class
 
 Version 0.4.0
 -------------
