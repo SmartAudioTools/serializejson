@@ -471,6 +471,7 @@ static PyObject* plus_inf_string_value = nullptr;
 static const size_t SJ_ATTENTE_MAX = 4096;
 
 struct HandlerContext {
+    bool sortie = false;        // hors de sa liste le temps d'un __setstate__
     PyObject* object;
     const char* key;
     SizeType keyLength;
@@ -2643,6 +2644,9 @@ struct PyHandler {
     bool gardeArgs = false;
     PyObject* argsEcrits = nullptr;        // réf forte, dict partagé
     bool detachee = false;      // enveloppe sortie de sa liste [DAT-49]
+    // un renvoi a été suivi : avant lui, aucun code de classe ne peut tenir
+    // un contenant encore ouvert [DAT-50]
+    bool renvoiSuivi = false;
     PyObject* argsEnCours = nullptr;       // réf forte, enveloppe qui se ferme
     // de même pour l'état remis à __setstate__ : document à renvois [DAT-44]
     bool gardeEtats = false;
@@ -3332,6 +3336,7 @@ struct PyHandler {
     // plus cher. Un échec n'a rien à propager — l'erreur est posée, et la
     // résolution ne trouvera simplement pas sa cible.
     void VerseTout() {
+        renvoiSuivi = true;
         for (size_t i = stack.size(); i-- > 0;)
             VerseAttente(stack[i]);
     }
@@ -5016,8 +5021,15 @@ struct PyHandler {
     }
 
     bool EndObject(SizeType member_count) {
+        size_t sorties = 0;
+        // (en cas d'erreur le document est abandonné : rien à remettre)
+        return FermeObjet(member_count, sorties)
+            && (sorties == 0 || RemetEnglobantes(sorties));
+    }
+
+    bool FermeObjet(SizeType member_count, size_t& sorties) {
         if (!gardeEtats)
-            return EndObjectCoeur(member_count);
+            return EndObjectCoeur(member_count, sorties);
         HandlerContext& ctx = stack.back();
         if (ctx.object != nullptr && PyDict_CheckExact(ctx.object)
             && PyDict_GET_SIZE(ctx.object) > 1 && !SjCopieEtat(ctx.object))
@@ -5035,7 +5047,7 @@ struct PyHandler {
         if (gardeArgs && args != nullptr && !SjArgsSansCible(args)
             && !SjClasseOctets(classe))
             argsEnCours = Py_NewRef(args);
-        bool ok = EndObjectCoeur(member_count);
+        bool ok = EndObjectCoeur(member_count, sorties);
         Py_CLEAR(argsEnCours);
         Py_CLEAR(etatEnCours);
         return ok;
@@ -5275,7 +5287,7 @@ struct PyHandler {
         return rc == 0;
     }
 
-    bool EndObjectCoeur(SizeType member_count) {
+    bool EndObjectCoeur(SizeType member_count, size_t& sorties) {
         HandlerContext& ctx_ref = stack.back();
 
         // ----- enveloppe capturée au parse : instanciation directe, sans
@@ -5451,7 +5463,8 @@ struct PyHandler {
                     // __dict__ : le dict d'état devient son __dict__ tel
                     // quel, comme sur la voie classique — sinon fusion
                     if (marque == 3) {
-                        if (!SjAppliqueSetstate(inst, mapping)) {
+                        if (!SortEnglobantes(sorties)
+                            || !SjAppliqueSetstate(inst, mapping)) {
                             Py_DECREF(inst);
                             Py_DECREF(mapping);
                             return false;
@@ -5550,7 +5563,8 @@ struct PyHandler {
                         return false;
                     }
                     if (marque == 3) {
-                        if (!SjAppliqueSetstate(inst, mapping)) {
+                        if (!SortEnglobantes(sorties)
+                            || !SjAppliqueSetstate(inst, mapping)) {
                             Py_DECREF(inst);
                             Py_DECREF(mapping);
                             return false;
@@ -5725,6 +5739,12 @@ struct PyHandler {
                 Py_DECREF(mapping);
                 return false;
             }
+            if (PyDict_CheckExact(mapping)
+                && PyDict_GetItem(mapping, class_key_name) != nullptr
+                && !SortEnglobantes(sorties)) {
+                Py_DECREF(mapping);
+                return false;
+            }
             if (decoderEndObject != nullptr) {
                 replacement = PyObject_CallFunctionObjArgs(decoderEndObject, mapping, nullptr);
             } else /* if (objectHook != nullptr) */ {
@@ -5763,6 +5783,39 @@ struct PyHandler {
         while (i-- > 0)
             if (PyList_GET_ITEM(liste, i) == enveloppe)
                 return PyList_SetSlice(liste, i, i + 1, nullptr) == 0;
+        return true;
+    }
+
+    // [DAT-50] les objets englobants, encore ouverts, sortent eux aussi de
+    // leurs listes le temps d'un __setstate__ : il pouvait copier une liste où
+    // leur enveloppe ne serait jamais remplacée. Remises aussitôt après, à la
+    // fin : les renvois suivants les traversent
+    bool SortEnglobantes(size_t& sorties) {
+        if (!renvoiSuivi)
+            return true;
+        for (size_t i = stack.size(); i-- > 1;) {
+            HandlerContext& ctx = stack[i];
+            HandlerContext& parent = stack[i - 1];
+            if (parent.isObject || parent.differe || !ctx.isObject
+                || ctx.object == nullptr || !PyDict_CheckExact(ctx.object)
+                || PyDict_GetItem(ctx.object, class_key_name) == nullptr)
+                continue;
+            if (!SortDeLaListe(parent.object, ctx.object))
+                return false;
+            ctx.sortie = true;
+            sorties++;
+        }
+        return true;
+    }
+
+    bool RemetEnglobantes(size_t sorties) {
+        for (size_t i = stack.size(); i-- > 1 && sorties != 0;)
+            if (stack[i].sortie) {
+                stack[i].sortie = false;
+                sorties--;
+                if (PyList_Append(stack[i - 1].object, stack[i].object) != 0)
+                    return false;
+            }
         return true;
     }
 

@@ -267,9 +267,18 @@ urgence avec les items par ordre décroissant d'urgence ».
     __setstate__ vient de changer. Autres formes : KeyError ou TypeError au suivi d'un renvoi.
     Mesure : 579 documents sur 20 000 graphes aléatoires à cycles dont l'état est renversé sur place.
 
-[A FAIRE] __setstate__ COPIE une liste ancêtre pendant qu'un objet englobant est encore ouvert : enveloppe brute dans la copie [DAT-50]
+[FAIT W13 - 01/01/2027] __setstate__ COPIE une liste ancêtre pendant qu'un objet englobant est encore ouvert : enveloppe brute dans la copie [DAT-50]
     Reste de DAT-49, exécuté (3.13), préexistant (7461204), en silence. C.__setstate__ fait s.w = list(e["w"]) ;
     l = [C(C(l))] : le C intérieur copie l alors que le C extérieur n'est pas fini, sa copie garde {"__class__": ...}.
     pickle y met une liste sans cet élément. Mesure : 428 documents sur 20 000 graphes aléatoires à cycles, tous avec
     une telle copie. Piste : sortir de leurs listes TOUTES les enveloppes ouvertes pendant __setstate__, puis les
     remettre (les renvois suivants les traversent) ; coût à mesurer.
+    Voir Notes/DONE/2027-01-01 - Copie d une liste ancetre.md (limite : pop() sur une liste ancêtre).
+
+[A FAIRE] Un CONSTRUCTEUR copie une liste ancêtre encore ouverte : enveloppe brute dans la copie [DAT-51]
+    Trouvé par le Superviseur (sonde sup30/constr.py), exécuté (3.13), préexistant (7461204), en silence. Reste de DAT-50.
+    I.__init__(self, l) fait self.w = list(l), écrit par __reduce__ = (I, (l,)) ; l = [1, I(l), 2], ou I(l) dans un ou
+    deux objets simples : dict brut dans 5 cas sur 6 (seul « direct, rehydrate=False » est juste).
+    N.__new__(cls, l) avec __getnewargs__ : brut dans les 3 cas en rehydrate=True, juste en rehydrate=False.
+    Cause probable (lue, non prouvée) : la voie du constructeur appelle la classe sans sortir les enveloppes ouvertes ;
+    en réhydratation, la propre enveloppe de l'objet est encore dans la liste. Coût à mesurer avant de coder.

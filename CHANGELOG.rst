@@ -194,6 +194,11 @@ Unreleased
 * fix: iterating over a file (``Decoder(path)``, ``load(..., iterator=True)``)
   refuses a ``}`` without its ``{`` and a backslash outside a string, as
   ``load`` does; the elements after them could be lost without an error
+* fix: a ``__setstate__`` that copies a list containing its object no longer
+  keeps in the copy the raw ``{"__class__": ...}`` dict of the objects still
+  being read around it. While it runs, these objects are out of the list, and
+  are put back at its end: a ``pop()`` on that list takes the element before,
+  and such a document may now raise an error when loaded
 
 Version 0.4.0
 -------------
