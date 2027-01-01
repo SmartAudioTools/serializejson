@@ -120,10 +120,15 @@ urgence avec les items par ordre décroissant d'urgence ».
     Trouvé par W13 en écrivant un test, exécuté, préexistant. « not yet able to load_iter on <class PosixPath> » ; avec
     str(chemin), ou sans iterator, la lecture marche.
 
-[A FAIRE - 30/12/2026] Itération : ce que load() refuse et que l'itération accepte encore, et l'inverse [API-24]
+[FAIT W13 - 01/01/2027] Itération : ce que load() refuse et que l'itération accepte encore, et l'inverse [API-24]
+    Voir Notes/DONE/2027-01-01 - Liste ancetre et separateurs d iteration.md. Reste : API-32.
     Trouvé par W13 en codant API-20, exécuté, préexistant. Séparateurs fautifs tolérés : « [1 2] », « [,1] », « [1,,2] »,
     « [1,2,] » s'itèrent sans erreur, load() les refuse. À l'inverse, un fichier à BOM se lit par load() mais pas par
     l'itération.
+
+[A FAIRE - 01/01/2027] Itération : une « } » orpheline est acceptée [API-32]
+    Trouvé à la relecture d'API-24, exécuté (3.13), préexistant. « [ } ] » rend [], « [}\n1\n] » rend [1], et
+    « [1,{} } ] » lu par 4 octets rend [1, {}] ; load() les refuse. À voir dans sj_scan_appended (C).
 
 [A FAIRE - 30/12/2026] append et dump ne mettent pas en page pareil les scalaires et les bytes [API-25]
     Trouvé par W13 en codant API-23, exécuté, préexistant (identique à 7dc7b13). Liste de scalaires : « [\n\t0, » par

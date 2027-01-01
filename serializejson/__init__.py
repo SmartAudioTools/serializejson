@@ -5532,6 +5532,9 @@ class _json_object_file_iterator(io.FileIO):
         self.fini = False       # crochet fermant vu : plus rien à rendre
         self.epuise = False     # fin du fichier atteinte
         self.defaut = None
+        self.virgules = 1       # depuis le dernier élément ; 1 : comme si
+        # le premier en suivait une. Il en faut une par élément [API-24]
+        self.premier = True
         # s = io.FileIO.read(self, 1)
         # if s not in (b"[", "["):
         #    raise Exception('the json data must start with "["')
@@ -5539,8 +5542,10 @@ class _json_object_file_iterator(io.FileIO):
             self.interesting = set(b'\\"{}[]')
             self.separators = set(b", \t\n\r")
             self.chars = list(b'\\"{}[]')
-            if isinstance(fp, str):
-                self._arme_index(fp)
+            if io.FileIO.read(self, 3) != b"\xef\xbb\xbf":   # BOM : passé
+                io.FileIO.seek(self, 0)
+                if isinstance(fp, str):
+                    self._arme_index(fp)
         else:
             self.interesting = set('\\"{}[]')
             self.separators = set(", \t\n\r")
@@ -5649,6 +5654,12 @@ class _json_object_file_iterator(io.FileIO):
                 if ranges:
                     debut, fin = ranges[0]
                     if pos == debut:
+                        if self.virgules != 1:
+                            self.defaut = self._MAL_FORME
+                            self.fini = True
+                            return b""
+                        self.virgules = 0
+                        self.premier = False
                         ranges.popleft()
                         self.shedule_break = True
                         return io.FileIO.read(self, fin - debut)
@@ -5686,6 +5697,7 @@ class _json_object_file_iterator(io.FileIO):
     def _scan_c(self, s):
         depuis = self.in_chunk_start
         dedans = self.in_object
+        entame = dedans or self.in_simple
         (
             ret_start,
             ret_end,
@@ -5713,13 +5725,27 @@ class _json_object_file_iterator(io.FileIO):
             # fin de la liste json : rien d'autre que des séparateurs (et le
             # crochet ouvrant) depuis l'élément précédent, sinon « {"a":2] »
             ou = s.find(b"]", depuis)
-            self._referme(s, ou, not dedans and s[depuis:ou].strip(
-                b", \t\n\r") in (b"", b"["))
+            self._referme(s, ou, not dedans
+                          and self.virgules == self.premier
+                          and s[depuis:ou].strip(b" \t\n\r") in (b"", b"["))
             return None
-        if (s[ret_end:ret_end + 1] == b"]"
-                and self.in_chunk_start == (ret_end + 1) % len(s)):
+        if not entame:
+            if depuis < ret_start:
+                self.virgules += s.count(b",", depuis, ret_start)
+            if ret_start < ret_end:
+                if self.virgules != 1 and self.liste:
+                    self.defaut = self._MAL_FORME
+                    self.fini = True
+                    self.in_simple = False
+                    return None
+                self.virgules = 0
+                self.premier = False
+        if ret_end < len(s) and self.in_chunk_start == (ret_end + 1) % len(s):
             # une valeur simple finit sur son terminateur, consommé avec elle
-            self._referme(s, ret_end)
+            if s[ret_end] == 44:        # ,
+                self.virgules = 1
+            elif s[ret_end] == 93:      # ]
+                self._referme(s, ret_end)
         return s[ret_start:ret_end]
 
     def _read_python(self, s):

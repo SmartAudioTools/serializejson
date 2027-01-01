@@ -2642,6 +2642,7 @@ struct PyHandler {
     // le document peut porter un renvoi vers eux [DAT-30]
     bool gardeArgs = false;
     PyObject* argsEcrits = nullptr;        // réf forte, dict partagé
+    bool detachee = false;      // enveloppe sortie de sa liste [DAT-49]
     PyObject* argsEnCours = nullptr;       // réf forte, enveloppe qui se ferme
     // de même pour l'état remis à __setstate__ : document à renvois [DAT-44]
     bool gardeEtats = false;
@@ -5316,7 +5317,7 @@ struct PyHandler {
                     // enveloppe différée : le dict n'a jamais existé ni été
                     // inséré — insertion simple chez le parent
                     return Handle(direct);
-                bool ok = ReplaceInParent(direct);
+                bool ok = ReplaceInParent(direct, vide);
                 // ReplaceInParent a relâché la réf du parent : s'il ne reste
                 // que la nôtre, le dict (resté vide) est recyclé pour la
                 // prochaine enveloppe au lieu d'être détruit
@@ -5348,7 +5349,7 @@ struct PyHandler {
         // vide, il est jeté et la cible prend sa place chez le parent
         if (refResolu != nullptr) {
             Py_DECREF(mapping);
-            return ReplaceInParent(refResolu);
+            return ReplaceInParent(refResolu, mapping);
         }
 
         if (!pendingB64.empty() && fastPlainEndObject)
@@ -5363,6 +5364,9 @@ struct PyHandler {
         }
 
         PyObject* replacement = nullptr;
+        // [DAT-49] retirée de sa liste, l'enveloppe peut n'y être plus tenue
+        // par personne : son adresse sert encore à la retrouver
+        SjTenue tenue{ListeVersee() ? Py_NewRef(mapping) : nullptr};
 
         // ----- réhydratation : enveloppe classique sans état {__class__
         // (, __init__|__new__)} d'une classe non native, fermée avant toute
@@ -5392,6 +5396,14 @@ struct PyHandler {
                         Py_DECREF(mapping);
                 }
             }
+        }
+
+        // (sans end_object ni object_hook, le dict reste tel quel à sa place)
+        if (replacement == nullptr && tenue.objet != nullptr
+            && (decoderEndObject != nullptr || objectHook != nullptr)
+            && !DetacheDuParent(mapping)) {
+            Py_DECREF(mapping);
+            return false;
         }
 
         // ----- chemin rapide de décodage par classe : {"__class__": nom,
@@ -5729,14 +5741,48 @@ struct PyHandler {
             Py_DECREF(replacement);
             return false;
         }
-        return ReplaceInParent(replacement);
+        return ReplaceInParent(replacement, mapping);
+    }
+
+    struct SjTenue {
+        PyObject* objet;
+        ~SjTenue() { Py_XDECREF(objet); }
+    };
+
+    // le parent est une liste déjà versée (un renvoi a été suivi) : ses
+    // éléments sont visibles, et un __setstate__ qui la tient peut la changer
+    bool ListeVersee() const {
+        return !stack.empty() && !stack.back().isObject
+            && !stack.back().differe;
+    }
+
+    // [DAT-49] sort `enveloppe` de la liste parente, où qu'un __setstate__
+    // l'ait mise. Absente (liste vidée) : rien à faire. Faux = erreur posée
+    bool SortDeLaListe(PyObject* liste, PyObject* enveloppe) {
+        Py_ssize_t i = PyList_GET_SIZE(liste);
+        while (i-- > 0)
+            if (PyList_GET_ITEM(liste, i) == enveloppe)
+                return PyList_SetSlice(liste, i, i + 1, nullptr) == 0;
+        return true;
+    }
+
+    // [DAT-49] l'objet n'entre dans la liste qu'une fois fini, comme avec
+    // pickle : son __setstate__ n'y voit ni ne copie sa propre enveloppe
+    bool DetacheDuParent(PyObject* enveloppe) {
+        if (!PyDict_CheckExact(enveloppe)
+            || PyDict_GetItem(enveloppe, class_key_name) == nullptr)
+            return true;
+        detachee = true;
+        return SortDeLaListe(stack.back().object, enveloppe);
     }
 
     // remplace, chez le parent, la valeur que l'objet venait d'y occuper —
     // ou la CAPTURE d'enveloppe du parent si c'est elle qui le tenait (les
     // enveloppes reconnues au parse ne passent pas par le dict). Consomme la
     // référence de replacement.
-    bool ReplaceInParent(PyObject* replacement) {
+    bool ReplaceInParent(PyObject* replacement, PyObject* remplace) {
+        const bool sortie = detachee;
+        detachee = false;
         if (!stack.empty()) {
             HandlerContext& current = stack.back();
 
@@ -5804,6 +5850,16 @@ struct PyHandler {
                 // Change these to PySequence_Size() and PySequence_SetItem(),
                 // should we implement Decoder.start_array()
                 Py_ssize_t listLen = PyList_GET_SIZE(current.object);
+                if (sortie || listLen == 0
+                    || PyList_GET_ITEM(current.object, listLen - 1) != remplace) {
+                    // [DAT-49] sortie avant d'être finie, ou déplacée par le
+                    // __setstate__ d'un descendant : elle va à la fin
+                    PyObject* liste = current.object;
+                    int rc = !sortie && !SortDeLaListe(liste, remplace)
+                        ? -1 : PyList_Append(liste, replacement);
+                    Py_DECREF(replacement);
+                    return rc == 0;
+                }
                 int rc = PyList_SetItem(current.object, listLen - 1, replacement);
 
                 // NB: PyList_SetItem() steals a reference on the replacement, so it must
@@ -5896,11 +5952,10 @@ struct PyHandler {
         }
         PyObject* replacement = PyObject_CallFunctionObjArgs(decoderEndArray, sequence,
                                                              nullptr);
+        bool ok = replacement != nullptr
+            && ReplaceInParent(replacement, sequence);
         Py_DECREF(sequence);
-        if (replacement == nullptr)
-            return false;
-
-        return ReplaceInParent(replacement);
+        return ok;
     }
 
     bool NaN() {

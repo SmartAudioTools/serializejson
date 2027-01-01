@@ -168,6 +168,13 @@ Unreleased
   ``[g, x]`` raised ``AttributeError`` when ``g.__setstate__`` keeps ``x``
   under another name than the one it was written under. Documents already
   written become readable, the format does not change
+* fix: when a ``__setstate__`` changes a list that contains its own object and
+  is still being read (``reverse``, ``clear``, ``insert``...), the finished
+  object no longer replaces another element, leaving its raw envelope (a dict)
+  in the list; it is added at the end of the list once complete
+* fix: iterating over a file refuses the separators that ``load`` refuses
+  (``[1 2]``, ``[,1]``, ``[1,,2]``, ``[1,2,]``) with a ``JSONDecodeError``, and
+  accepts a leading UTF-8 byte order mark as ``load`` does
 * fix: when a ``__setstate__`` modifies in place a list, a deque or a dict of
   its state (``reverse``, ``pop``, ``clear``...), the objects shared with the
   rest of the document are found again: ``loads`` gave one in place of another,
