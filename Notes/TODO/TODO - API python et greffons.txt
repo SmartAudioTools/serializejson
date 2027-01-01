@@ -131,7 +131,7 @@ urgence avec les items par ordre décroissant d'urgence ».
     « [1,{} } ] » lu par 4 octets rend [1, {}] ; load() les refuse. De même pour un antislash hors d'une chaîne.
     Voir Notes/DONE/2027-01-01 - Caracteres orphelins a l iteration.md.
 
-[A FAIRE - 30/12/2026] append et dump ne mettent pas en page pareil les scalaires et les bytes [API-25]
+[FAIT W13 - 01/01/2027] append et dump ne mettent pas en page pareil les scalaires et les bytes [API-25]
     Trouvé par W13 en codant API-23, exécuté, préexistant (identique à 7dc7b13). Liste de scalaires : « [\n\t0, » par
     append contre « [0,1] » par dump ; bytes : « \n}\n] » contre « \n\t}\n] ». Cosmétique, la relecture est la même.
 

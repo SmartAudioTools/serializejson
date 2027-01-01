@@ -3094,13 +3094,15 @@ class Decoder(rapidjson.Decoder):
         # obj est l'homologue vivant de la racine, adopté par le crochet
         # construct au fil du parse ; passé au C il basculerait sur la voie
         # update (document entier en dicts, puis _maj)
+        # un constructeur peut relire avec ce même décodeur [DAT-56]
+        englobante = self._live_root, self._discarded
         self._live_root = obj
         self._discarded = []
         try:
             result = self.__call__(json=json, obj=None)
         finally:
-            self._live_root = None
-            discarded, self._discarded = self._discarded, None
+            discarded = self._discarded
+            self._live_root, self._discarded = englobante
         # homologues remplacés, défaussés APRÈS le parse : les détacher en
         # cours de route décalerait les rangs des enfants Qt (~children)
         for live in discarded:
@@ -3168,6 +3170,8 @@ class Decoder(rapidjson.Decoder):
     construct = None
     _live_root = None
     _discarded = None
+    # {id: noeud ouvert, ou son remplaçant}, remis à None à chaque lecture
+    _finis = None
     # {id: vivant déjà adopté}, un seul rôle par lecture : créé et effacé par
     # le C (SjAdoptes) avant tout _construct qui a des `keys`
     _adoptes = None
@@ -3564,6 +3568,15 @@ class Decoder(rapidjson.Decoder):
                        and derniere in ("__init__", "__new__"))
             if ouverts:
                 lus = list(args.values() if type(args) is dict else args)
+                # enveloppe, puis noeuds encore ouverts jusqu'au renvoi : le
+                # constructeur a pu les copier, la fin les y remplace [DAT-55]
+                ouverts_la = {id(dict_): dict_}
+                noeud = args
+                while (type(noeud) in (list, dict) and noeud
+                       and id(noeud) not in ouverts_la):
+                    ouverts_la[id(noeud)] = noeud
+                    noeud = (noeud[-1] if type(noeud) is list
+                             else noeud[next(reversed(noeud))])
                 renvois = self.duplicates_to_replace
             try:
                 objet = self._inst_from_dict({
@@ -3582,8 +3595,12 @@ class Decoder(rapidjson.Decoder):
                 # liste est reposée : le constructeur a pu lire avec ce
                 # même décodeur, ce qui la retire
                 renvois.append({"$ref": RefEnAttente("root"),
-                                _ARGS_LUS: (inst, args, lus)})
+                                _ARGS_LUS: (inst, args, lus, ouverts_la)})
                 self.duplicates_to_replace = renvois
+                # le C y pose la version finie de chacun quand il le ferme
+                if self._finis is None:
+                    self._finis = {}
+                self._finis.update(ouverts_la)
             inst = dict_["__class__"] = objet
         return inst
 
@@ -3600,9 +3617,11 @@ class Decoder(rapidjson.Decoder):
         arguments = self.__dict__.pop("_args_ecrits", None)
         args_lus = [marqueur for marqueur in self.duplicates_to_replace
                     if _ARGS_LUS in marqueur]
+        remplaces = {}
+        finis, self._finis = self._finis, None
         if args_lus:
             for marqueur in args_lus:
-                class_str, args, lus = marqueur[_ARGS_LUS]
+                class_str, args, lus, ouverts_la = marqueur[_ARGS_LUS]
                 if type(args) is dict:
                     args = list(args.values())
                 if len(args) != len(lus) or any(
@@ -3611,10 +3630,13 @@ class Decoder(rapidjson.Decoder):
                         and not (type(arg) is dotdict and type(lu) is dict)
                         for arg, lu in zip(args, lus)):
                     raise TypeError(_ARGS_INCOMPLETS % class_str)
+                for id_ in ouverts_la:
+                    if finis[id_] is not ouverts_la[id_]:
+                        remplaces[id_] = finis[id_]
             self.duplicates_to_replace = [
                 marqueur for marqueur in self.duplicates_to_replace
                 if _ARGS_LUS not in marqueur]
-            if not placeholders and not self.duplicates_to_replace:
+            if not (placeholders or self.duplicates_to_replace or remplaces):
                 return loaded
         for placeholder in self.duplicates_to_replace:
             if id(placeholder) in externes:
@@ -3633,6 +3655,7 @@ class Decoder(rapidjson.Decoder):
                     '{"$ref": "%s"} pointing to himself' % placeholder["$ref"]
                 )
             placeholders[id(placeholder)] = referenced
+        placeholders.update(remplaces)
         for id_, referenced in placeholders.items():
             followed = {id_}
             while id(referenced) in placeholders:
@@ -3644,7 +3667,8 @@ class Decoder(rapidjson.Decoder):
         # puis remplacement de toutes leurs occurrences par UN parcours de
         # l'arbre charge — deterministe, au lieu de gc.collect() suivi d'un
         # gc.get_referrers() par marqueur (couteux : tout le tas a chaque fois)
-        loaded = _replace_ref_placeholders(loaded, placeholders)
+        loaded = _replace_ref_placeholders(
+            loaded, placeholders, remplaces.values())
         for inst, etat in self.__dict__.pop("_etats_en_attente", ()):
             if id(etat) in placeholders:   # sinon reste d'un appel échoué
                 instance(inst, __state__=placeholders[id(etat)])
@@ -3866,6 +3890,13 @@ class Decoder(rapidjson.Decoder):
                 return noeud
             if type(vivant) in (dict, dotdict) and (racine or "dict" in updatables):
                 self._prend(noeud, vivant)
+                if self._avec_renvois:    # comme pour une liste [DAT-54]
+                    anciens = dict(vivant)
+                    vivant.clear()
+                    for cle, valeur in noeud.items():
+                        vivant[cle] = self._maj(
+                            anciens.get(cle, _ABSENT), valeur)
+                    return vivant
                 for cle in [cle for cle in vivant if cle not in noeud]:
                     del vivant[cle]
                 for cle, valeur in noeud.items():
@@ -4164,6 +4195,7 @@ class Decoder(rapidjson.Decoder):
         self._updating = False
         self.root = None
         self.duplicates_to_replace = []
+        self._finis = None
         # False : la racine n'est pas supposée connue pendant le parse — les
         # $ref éventuels passent par les marqueurs, résolus après coup (le
         # chemin général, correct que l'objet appendé soit dict, liste ou
@@ -4726,14 +4758,15 @@ class _DecodeurChiffre:
                          " whole, iteration is not supported")
 
 
-def _replace_ref_placeholders(root, placeholders):
+def _replace_ref_placeholders(root, placeholders, autres=()):
     # Remplace en place, dans les dicts, listes, attributs et slots de l'arbre
     # chargé, les marqueurs {"$ref": ...} (clé : id du marqueur) par leur cible.
     # Parcours itératif (pas de limite de récursion) protégé des cycles.
     # Un tuple qui contient un marqueur est refait, puis remplacé à son tour :
-    # rend la racine, qui peut être ce tuple [DAT-26]
+    # rend la racine, qui peut être ce tuple [DAT-26]. `autres` : départs que la
+    # racine n'atteint qu'après remplacement [DAT-55]
     tuples = []
-    _parcourt_ref_placeholders([root], placeholders, tuples)
+    _parcourt_ref_placeholders([root, *autres], placeholders, tuples)
     if any(id(value) in placeholders for node in tuples for value in node):
         refaits = _refait_tuples(tuples, placeholders)
         for id_, cible in placeholders.items():
@@ -4840,7 +4873,8 @@ def _parcourt_ref_placeholders(stack, placeholders, tuples):
                 # le __dict__ entier peut être un marqueur {"$ref": ...}
                 # différé (clé "__dict__" assignée par instance())
                 replacement = placeholders.get(id(node_dict))
-                if replacement is not None:
+                # node : ce dict est l'enveloppe de node, devenue la sienne
+                if replacement is not None and replacement is not node:
                     node.__dict__ = replacement
                     node_dict = replacement
                 stack.append(node_dict)

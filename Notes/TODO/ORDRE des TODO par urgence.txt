@@ -23,42 +23,11 @@ fausse > défaut atteint par l'API usuelle > robustesse rare > outillage > propr
 2. Perte de données silencieuse, paramètres par défaut : FAIT (DONE 2026-12-28)
 3. Plantage du processus sur entrée forgée : FAIT (DONE 2026-12-28)
 4. Surface d'attaque restante : FAIT (DONE 2026-12-28)
-5. Filet avant toute publication
-   PUB-2   tests de non-régression des bloquants
+5. Filet avant toute publication : FAIT
 6. Données fausses dans des cas moins courants
    DAT-46  dict rendu par __getstate__ et tenu ailleurs : partage perdu (décision de format)
-   DAT-54  constructeur ou __setstate__ qui copie un dict ancêtre : enveloppe brute dans la copie
-   DAT-56  constructeur qui relit avec le même décodeur : renvois en attente perdus
-   DAT-55  constructeur qui copie une liste contenant son propre objet : {"$ref": ...} dans la copie
-   API-25  mise en page différente entre append et dump (cosmétique)
-   DAT-4   numpy ordre d'octets inverse
-   DAT-11  dump tronque l'original avant de sérialiser
-   DAT-5   clé contenant ']
-   DAT-6   complex / range / slice
-   DAT-7   plan d'attributs et memoContainers
-7. Fils et mémoire
-   FIL-1   fork pendant une écriture en vol
-   FIL-2   std::thread sans try
-   FIL-3   Reserve après malloc raté
-   FIL-5   mtScratch partagé
-   FIL-6   _attend_chiffres
-   FIL-4   paramètres globaux
-   FIL-7   id_to_path jamais purgé
-   CRA-7   blosc_decompress_chunks int32
-   CRA-8   bytearray redimensionné pendant le parse
-   SEC-9   index sidecar cru sans contrôle
-9. Publication et documentation
-   PUB-6   tests qui réécrivent les goldens
-   DEP-1   c-blosc2 modifié sans patch
-   SEC-10  age LOGN_MAX
+   DAT-57  restes de DAT-54 et DAT-55 : __init__ qui est un objet, dotdict=True
+7. Fils et mémoire : FAIT
+9. Publication et documentation : FAIT
 10. Fond de cale
-   CRA-9   corpus de fuzz
-   CRA-10  mineurs C
-   API-8   array 'u' (avant 3.16)
    API-9   mineurs python
-   DOC-4   docstring du module
-   DOC-5   consolidation CLAUDE.md
-   DEP-2   .gitignore
-   DEP-3   fichiers morts
-   DEP-6   CRLF
-   DEP-7   .git 428 Mo

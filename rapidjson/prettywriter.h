@@ -382,7 +382,7 @@ public:
             return true;
         }
         size_t profondeur =
-            Base::level_stack_.GetSize() / sizeof(typename Base::Level);
+            Base::level_stack_.GetSize() / sizeof(typename Base::Level) + indentBase_;
         const size_t indentFils = (profondeur + 1) * indentCharCount_;
         {   // « {\n<indent> » en une réservation
             char* d = Base::os_->Reserve(indentFils + 2);

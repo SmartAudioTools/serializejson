@@ -295,18 +295,25 @@ urgence avec les items par ordre décroissant d'urgence ».
     unexpected keyword argument '$ref' ». pickle lit ce document. 759 lectures sur 20 000 (10 000 graphes, deux modes).
     L'objet n'existe pas encore quand le renvoi est lu : au minimum, un message qui le dise.
 
-[A FAIRE] Un constructeur ou un __setstate__ qui copie un DICT ancêtre y garde l'enveloppe brute, en silence [DAT-54]
+[FAIT W13 - 01/01/2027] Un constructeur ou un __setstate__ qui copie un DICT ancêtre y garde l'enveloppe brute, en silence [DAT-54]
     Trouvé par W13, exécuté (3.13), préexistant, avec et sans obj=. P.__init__(self, d) fait self.c = dict(d) ;
     d = {"a": 1, "p": P(d), "b": 2} : c["p"] est {"__class__": ..., "__init__": ...} (rehydrate=True) ou {} (False).
     DAT-49, 50, 51 et 52 ne traitent que les listes. Sonde : serializejson_essais/equipe/w13/d52.py.
 
-[A FAIRE] Un constructeur qui copie une liste contenant directement son propre objet garde {"$ref": "root"} [DAT-55]
+[FAIT W13 - 01/01/2027] Un constructeur qui copie une liste contenant directement son propre objet garde {"$ref": "root"} [DAT-55]
     Trouvé par W13 (fuzz52), exécuté (3.13), préexistant, en silence, deux modes. I.__init__(self, l) fait
     self.w = list(l) ; {"__class__": "I", "__init__": [[{"$ref": "root"}]]} : w == [{"$ref": "root"}]. La copie de pickle
     est vide. Sans copie (self.w = l), la lecture est juste. 1140 lectures sur 8000 graphes dont la racine est un objet.
 
-[A FAIRE] Constructeur qui relit avec le décodeur qui est en train de lire : renvois en attente perdus [DAT-56]
+[FAIT W13 - 01/01/2027] Constructeur qui relit avec le décodeur qui est en train de lire : renvois en attente perdus [DAT-56]
     Trouvé par le relecteur de W13, exécuté (3.13), préexistant (8a92d57). La lecture imbriquée remplace puis retire
     duplicates_to_replace : les renvois en attente de la lecture externe ne sont plus résolus, et un argument perdu n'est
     plus signalé (DAT-53), en silence (rehydrate=False). En rehydrate=True : « 'NoneType' object is not iterable ». Piste :
     le C garde l'attribut à l'entrée et le repose à la sortie. loads() du module n'est pas concerné (non vérifié).
+
+[A FAIRE] Copie d'un ancêtre par un constructeur : restes de DAT-54 à DAT-56 [DAT-57]
+    Trouvé par W13 (fuzz52), exécuté (3.13), préexistant, en silence : marqueur ou enveloppe brute dans la copie.
+    1. "__init__" dont la valeur est directement un objet au lieu d'une liste, et dont le constructeur copie l'ancêtre :
+       3 lectures sur 8000 graphes. 2. dotdict=True : 12 lectures sur 8000 graphes. Cause non cherchée. Basse urgence.
+    3. Itération (Decoder(chemin)) : la copie faite par un constructeur qui relit avec le même décodeur garde un
+       {"$ref"} brut (relecteur, exécuté ; levait AttributeError avant DAT-56).

@@ -204,6 +204,14 @@ Unreleased
 * fix: an object contained in its own constructor arguments could silently lose
   the arguments that follow when loaded; it now raises a ``TypeError`` naming
   its class
+* fix: a constructor or a ``__setstate__`` that copies a dict containing its
+  object no longer keeps in the copy the raw ``{"__class__": ...}`` dict of the
+  objects still being read around it: while it runs, they are out of that dict
+* fix: a constructor that copies an argument containing the object being built
+  now gets this object in its copy, instead of a raw ``{"$ref": ...}`` dict
+* fix: a constructor that loads another document with the ``Decoder`` that is
+  reading it no longer loses the pending references of the outer document
+* fix: ``append`` indents ``bytes`` and ``bytearray`` like ``dump`` does
 
 Version 0.4.0
 -------------

@@ -447,6 +447,7 @@ static PyObject* chunk_size_name = nullptr;
 static PyObject* converted_numpy_name = nullptr;
 static PyObject* not_authorized_name = nullptr;
 static PyObject* updating_name = nullptr;
+static PyObject* finis_name = nullptr;
 static PyObject* startswith_curly_name = nullptr;
 static PyObject* duplicates_name = nullptr;
 static PyObject* dotdict_name = nullptr;
@@ -1660,7 +1661,17 @@ typedef struct {
     void* sjValCache;          // KeyCacheSlot[kValCacheSize]
     unsigned sjValCacheCount;
     int sjValCacheBudget;      // crédit adaptatif, persistant lui aussi
+    unsigned appels;           // lectures en cours sur cette instance
 } DecoderObject;
+
+// [DAT-56] une lecture de plus en cours, le temps de la portée
+struct SjLecture {
+    DecoderObject* decodeur;
+    explicit SjLecture(PyObject* self) : decodeur((DecoderObject*) self) {
+        decodeur->appels++;
+    }
+    ~SjLecture() { decodeur->appels--; }
+};
 
 
 // décode une clé d'ENVELOPPE de dict à clés non-str rencontrée dans un
@@ -2643,6 +2654,9 @@ struct PyHandler {
     // le document peut porter un renvoi vers eux [DAT-30]
     bool gardeArgs = false;
     PyObject* argsEcrits = nullptr;        // réf forte, dict partagé
+    // [DAT-55] id -> version finie des noeuds qu'un constructeur appelé avant
+    // la fin de ses arguments a pu copier (Decoder._materialize). Réf forte
+    PyObject* finis = nullptr;
     bool detachee = false;      // enveloppe sortie de sa liste [DAT-49]
     // un renvoi a été suivi : avant lui, aucun code de classe ne peut tenir
     // un contenant encore ouvert [DAT-50]
@@ -2908,6 +2922,7 @@ struct PyHandler {
         Py_XDECREF(typeValuesCache);
         Py_XDECREF(rootObject);
         Py_XDECREF(argsEcrits);
+        Py_XDECREF(finis);
         Py_XDECREF(argsEnCours);
         Py_XDECREF(etatEnCours);
         while (nDictsLibres > 0)
@@ -3973,7 +3988,7 @@ struct PyHandler {
         // [DAT-51] après SjChaine, qui lit les positions. `fermee` :
         // l'enveloppe de l'objet, si son niveau est déjà dépilé
         if (renvoiSuivi && args != nullptr && !SjArgsSansCible(args)
-            && !((fermee == nullptr || !ListeVersee()
+            && !((fermee == nullptr || !ParentVisible()
                   || DetacheDuParent(fermee))
                  && SortEnglobantes(sorties))) {
             Py_XDECREF(cles);
@@ -5287,6 +5302,20 @@ struct PyHandler {
         return PyList_CheckExact(args) && SjSuiteSimple(args);
     }
 
+    // enveloppe dont ni les arguments ni l'état ne tiennent un ancêtre : son
+    // constructeur et son __setstate__ n'en verront aucun. Liste longue : dite
+    // « peut-être », n objets qui la partagent la rebalaieraient n fois
+    static bool SjEnveloppeSansCible(PyObject* enveloppe) {
+        PyObject *cle, *valeur;
+        for (Py_ssize_t i = 0; PyDict_Next(enveloppe, &i, &cle, &valeur);)
+            if (((PyList_CheckExact(valeur) && PyList_GET_SIZE(valeur) > 8)
+                 || !SjArgsSansCible(valeur))
+                // sous __class__ : l'instance, déjà construite
+                && PyUnicode_Compare(cle, class_key_name) != 0)
+                return false;
+        return true;
+    }
+
     // leur charge est du texte (ou le tampon où il se décode), la forme d'un
     // tableau une liste neuve : rien que l'encodeur désigne par un renvoi
     static bool SjClasseOctets(PyObject* classe) {
@@ -5413,7 +5442,7 @@ struct PyHandler {
         PyObject* replacement = nullptr;
         // [DAT-49] retirée de sa liste, l'enveloppe peut n'y être plus tenue
         // par personne : son adresse sert encore à la retrouver
-        SjTenue tenue{ListeVersee() ? Py_NewRef(mapping) : nullptr};
+        SjTenue tenue{ParentVisible() ? Py_NewRef(mapping) : nullptr};
 
         // ----- réhydratation : enveloppe classique sans état {__class__
         // (, __init__|__new__)} d'une classe non native, fermée avant toute
@@ -5449,6 +5478,7 @@ struct PyHandler {
         // (sans end_object ni object_hook, le dict reste tel quel à sa place)
         if (replacement == nullptr && tenue.objet != nullptr
             && (decoderEndObject != nullptr || objectHook != nullptr)
+            && !(PyDict_CheckExact(mapping) && SjEnveloppeSansCible(mapping))
             && !DetacheDuParent(mapping)) {
             Py_DECREF(mapping);
             return false;
@@ -5785,7 +5815,16 @@ struct PyHandler {
                 return false;
             }
             if (decoderEndObject != nullptr) {
+                const bool renvoi = finis == nullptr && PyDict_CheckExact(mapping)
+                    && PyDict_GetItem(mapping, ref_key_name) != nullptr;
                 replacement = PyObject_CallFunctionObjArgs(decoderEndObject, mapping, nullptr);
+                if (renvoi && replacement != nullptr) {
+                    finis = PyObject_GetAttr(decoderObject, finis_name);
+                    if (finis == nullptr)
+                        PyErr_Clear();
+                    else if (!PyDict_CheckExact(finis))
+                        Py_CLEAR(finis);   // aucun objet créé en avance
+                }
             } else /* if (objectHook != nullptr) */ {
                 replacement = PyObject_CallFunctionObjArgs(objectHook, mapping, nullptr);
             }
@@ -5808,11 +5847,12 @@ struct PyHandler {
         ~SjTenue() { Py_XDECREF(objet); }
     };
 
-    // le parent est une liste déjà versée (un renvoi a été suivi) : ses
-    // éléments sont visibles, et un __setstate__ qui la tient peut la changer
-    bool ListeVersee() const {
-        return !stack.empty() && !stack.back().isObject
-            && !stack.back().differe;
+    // un renvoi a été suivi : le parent (liste déjà versée, ou dict [DAT-54])
+    // peut être tenu par un __setstate__ ou un constructeur, qui y verrait
+    // l'enveloppe
+    bool ParentVisible() const {
+        return !stack.empty() && (stack.back().isObject
+            ? renvoiSuivi : !stack.back().differe);
     }
 
     // [DAT-49] sort `enveloppe` de la liste parente, où qu'un __setstate__
@@ -5825,8 +5865,26 @@ struct PyHandler {
         return true;
     }
 
+    // idem pour un parent liste ou dict. 1 = à remettre, 0 = pas visible là
+    // (capture d'enveloppe, dict d'enveloppe), -1 = erreur posée
+    int SortDuParent(HandlerContext& parent, PyObject* enveloppe) {
+        if (!parent.isObject)
+            return SortDeLaListe(parent.object, enveloppe) ? 1 : -1;
+        if (parent.envState != 0 || parent.keyValuePairs
+            || !PyDict_CheckExact(parent.object)
+            || PyDict_GetItem(parent.object, class_key_name) != nullptr)
+            return 0;
+        PyObject* cle = KeyString(parent.key, (size_t) parent.keyLength);
+        if (cle == nullptr)
+            return -1;
+        int rc = PyDict_GetItem(parent.object, cle) != enveloppe ? 0
+            : PyDict_DelItem(parent.object, cle) == 0 ? 1 : -1;
+        Py_DECREF(cle);
+        return rc;
+    }
+
     // [DAT-50] les objets englobants, encore ouverts, sortent eux aussi de
-    // leurs listes le temps d'un __setstate__ ou d'un constructeur : il
+    // leurs parents le temps d'un __setstate__ ou d'un constructeur : il
     // pouvait copier une liste où leur enveloppe ne serait jamais remplacée.
     // Remises aussitôt après, à la fin : les renvois suivants les traversent
     bool SortEnglobantes(size_t& sorties) {
@@ -5835,16 +5893,17 @@ struct PyHandler {
         for (size_t i = stack.size(); i-- > 1;) {
             HandlerContext& ctx = stack[i];
             HandlerContext& parent = stack[i - 1];
-            if (parent.isObject || parent.differe || !ctx.isObject
+            if ((!parent.isObject && parent.differe) || !ctx.isObject
                 || ctx.sortie || ctx.object == nullptr
                 || !PyDict_CheckExact(ctx.object)
                 || (ctx.envState == 0
                     && PyDict_GetItem(ctx.object, class_key_name) == nullptr))
                 continue;
-            if (!SortDeLaListe(parent.object, ctx.object))
+            int sorti = SortDuParent(parent, ctx.object);
+            if (sorti < 0)
                 return false;
-            ctx.sortie = true;
-            sorties++;
+            ctx.sortie = sorti != 0;
+            sorties += ctx.sortie;
         }
         return true;
     }
@@ -5854,20 +5913,31 @@ struct PyHandler {
             if (stack[i].sortie) {
                 stack[i].sortie = false;
                 sorties--;
-                if (PyList_Append(stack[i - 1].object, stack[i].object) != 0)
+                HandlerContext& parent = stack[i - 1];
+                if (!parent.isObject) {
+                    if (PyList_Append(parent.object, stack[i].object) != 0)
+                        return false;
+                    continue;
+                }
+                PyObject* cle = KeyString(parent.key,
+                                          (size_t) parent.keyLength);
+                int rc = cle == nullptr ? -1
+                    : PyDict_SetItem(parent.object, cle, stack[i].object);
+                Py_XDECREF(cle);
+                if (rc != 0)
                     return false;
             }
         return true;
     }
 
-    // [DAT-49] l'objet n'entre dans la liste qu'une fois fini, comme avec
+    // [DAT-49] l'objet n'entre chez son parent qu'une fois fini, comme avec
     // pickle : son __setstate__ n'y voit ni ne copie sa propre enveloppe
     bool DetacheDuParent(PyObject* enveloppe) {
         if (!PyDict_CheckExact(enveloppe)
             || PyDict_GetItem(enveloppe, class_key_name) == nullptr)
             return true;
         detachee = true;
-        return SortDeLaListe(stack.back().object, enveloppe);
+        return SortDuParent(stack.back(), enveloppe) >= 0;
     }
 
     // remplace, chez le parent, la valeur que l'objet venait d'y occuper —
@@ -5875,6 +5945,17 @@ struct PyHandler {
     // enveloppes reconnues au parse ne passent pas par le dict). Consomme la
     // référence de replacement.
     bool ReplaceInParent(PyObject* replacement, PyObject* remplace) {
+        if (finis != nullptr) {
+            PyObject* id = PyLong_FromVoidPtr(remplace);
+            int suivi = id == nullptr ? -1 : PyDict_Contains(finis, id);
+            if (suivi > 0)
+                suivi = PyDict_SetItem(finis, id, replacement);
+            Py_XDECREF(id);
+            if (suivi < 0) {
+                Py_DECREF(replacement);
+                return false;
+            }
+        }
         const bool sortie = detachee;
         detachee = false;
         if (!stack.empty()) {
@@ -7371,6 +7452,7 @@ static PyObject*
 decoder_raw_decode(PyObject* self, PyObject* jsonObject, PyObject* chunkSizeObj,
                    Py_ssize_t refRang = -1)
 {
+    SjLecture lecture(self);    // l'itération n'a que cet appel
     size_t chunkSize = 65536;
 
     if (chunkSizeObj && chunkSizeObj != Py_None) {
@@ -7482,12 +7564,64 @@ static PyObject* sj_exception_cpp(const std::exception* e);
 static PyObject*
 decoder_call_corps(PyObject* self, PyObject* args, PyObject* kwargs);
 
+// [DAT-56] un constructeur relit avec le décodeur qui est en train de lire :
+// les attributs volatils de la lecture englobante lui sont rendus après
+static PyObject*
+decoder_call_imbrique(PyObject* self, PyObject* args, PyObject* kwargs)
+{
+    static const char* const volatils[] = {
+        "_noeuds_faits", "_vivants_pris", "_renvois_connus", "_avec_renvois",
+        "_args_ecrits", "_etats_en_attente", "_finis"};
+    PyObject* dict = PyObject_GenericGetDict(self, nullptr);
+    if (dict == nullptr)
+        return nullptr;
+    PyObject* avant = PyDict_Copy(dict);
+    bool ok = avant != nullptr;
+    for (const char* nom : volatils)
+        if (ok && PyDict_GetItemString(avant, nom) != nullptr)
+            ok = PyDict_DelItemString(dict, nom) == 0;
+    PyObject* res = ok ? decoder_call_corps(self, args, kwargs) : nullptr;
+    PyObject *etype, *evalue, *etb;
+    PyErr_Fetch(&etype, &evalue, &etb);
+    PyObject* poses[] = {
+        converted_numpy_name, not_authorized_name, updating_name,
+        root_attr_name, duplicates_name, startswith_curly_name,
+        fast_start_object_name, fast_plain_end_object_name};
+    auto rend = [&](PyObject* nom) {
+        PyObject* valeur = nom == nullptr ? nullptr : PyDict_GetItem(avant, nom);
+        if (nom != nullptr && (valeur != nullptr
+                ? PyDict_SetItem(dict, nom, valeur)
+                : PyDict_GetItem(dict, nom) != nullptr
+                    ? PyDict_DelItem(dict, nom) : 0) != 0)
+            PyErr_Clear();
+    };
+    if (avant != nullptr) {
+        for (PyObject* nom : poses)
+            rend(nom);
+        for (const char* texte : volatils) {
+            PyObject* nom = PyUnicode_FromString(texte);
+            rend(nom);
+            Py_XDECREF(nom);
+        }
+        PyErr_Clear();
+    }
+    Py_XDECREF(avant);
+    Py_DECREF(dict);
+    if (etype != nullptr)
+        PyErr_Restore(etype, evalue, etb);
+    return res;
+}
+
 // FIL-2 : voir sj_exception_cpp
 static PyObject*
 decoder_call(PyObject* self, PyObject* args, PyObject* kwargs)
 {
     SjParamsFil restaure;   // FIL-4 : détruite après les catch, GIL tenu
     try {
+        if (((DecoderObject*) self)->appels != 0
+            && sj_is_registered(self, sj_decoder_type))
+            return decoder_call_imbrique(self, args, kwargs);
+        SjLecture lecture(self);
         return decoder_call_corps(self, args, kwargs);
     } catch (const std::bad_alloc&) {
         return sj_exception_cpp(nullptr);
@@ -7567,6 +7701,7 @@ decoder_call_corps(PyObject* self, PyObject* args, PyObject* kwargs)
         || sj_set_new_volatile(self, not_authorized_name,
                                PySet_New(nullptr)) < 0
         || PyObject_GenericSetAttr(self, updating_name, Py_False) < 0
+        || PyObject_GenericSetAttr(self, finis_name, Py_None) < 0
         || PyObject_GenericSetAttr(self, root_attr_name, Py_None) < 0
         || sj_set_new_volatile(self, duplicates_name, PyList_New(0)) < 0)
         return nullptr;
@@ -7794,6 +7929,7 @@ decoder_new(PyTypeObject* type, PyObject* args, PyObject* kwargs)
     d->sjValCache = nullptr;
     d->sjValCacheCount = 0;
     d->sjValCacheBudget = 512;
+    d->appels = 0;
 
     return (PyObject*) d;
 }
@@ -14644,6 +14780,7 @@ module_exec(PyObject* m)
         PyUnicode_InternFromString("converted_numpy_array_from_lists");
     not_authorized_name = PyUnicode_InternFromString("not_authorized_classes");
     updating_name = PyUnicode_InternFromString("_updating");
+    finis_name = PyUnicode_InternFromString("_finis");
     startswith_curly_name = PyUnicode_InternFromString("json_startswith_curly");
     duplicates_name = PyUnicode_InternFromString("duplicates_to_replace");
     dotdict_name = PyUnicode_InternFromString("dotdict");
@@ -14683,6 +14820,7 @@ module_exec(PyObject* m)
         || converted_numpy_name == nullptr
         || not_authorized_name == nullptr
         || updating_name == nullptr
+        || finis_name == nullptr
         || startswith_curly_name == nullptr
         || duplicates_name == nullptr
         || dotdict_name == nullptr
