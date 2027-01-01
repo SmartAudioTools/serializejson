@@ -212,6 +212,11 @@ Unreleased
 * fix: a constructor that loads another document with the ``Decoder`` that is
   reading it no longer loses the pending references of the outer document
 * fix: ``append`` indents ``bytes`` and ``bytearray`` like ``dump`` does
+* fix: a dict returned by ``__getstate__`` or ``__reduce__`` and also held
+  elsewhere in the document is the same dict again once loaded, when the class
+  has a ``__setstate__``: it is written once, and ``{"$ref": "....__state__"}``
+  points to it. Older versions cannot read such a reference; documents without
+  this sharing are unchanged
 
 Version 0.4.0
 -------------

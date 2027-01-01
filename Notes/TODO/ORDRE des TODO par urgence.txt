@@ -25,7 +25,6 @@ fausse > défaut atteint par l'API usuelle > robustesse rare > outillage > propr
 4. Surface d'attaque restante : FAIT (DONE 2026-12-28)
 5. Filet avant toute publication : FAIT
 6. Données fausses dans des cas moins courants
-   DAT-46  dict rendu par __getstate__ et tenu ailleurs : partage perdu (décision de format)
    DAT-57  restes de DAT-54 et DAT-55 : __init__ qui est un objet, dotdict=True
 7. Fils et mémoire : FAIT
 9. Publication et documentation : FAIT

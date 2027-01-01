@@ -240,11 +240,9 @@ urgence avec les items par ordre décroissant d'urgence ».
     Même échec avec "a[0]" et "é.". De tels noms ne viennent que de setattr, de vars(o) ou d'un __getstate__.
     Piste : à la LECTURE seule, essayer les noms de plus en plus longs que l'objet porte ; format inchangé.
 
-[A FAIRE - 31/12/2026] Dict rendu par __getstate__ et tenu aussi ailleurs : partage perdu à la relecture [DAT-46]
-    Trouvé par le Superviseur (sup30/sonde.py), cause lue par W13, exécuté (3.13), préexistant, TOUTES les voies de lecture :
-    d = {"z": 3} ; S.__getstate__ rend d lui-même ; dumps([S(d), d]) écrit [{"__class__":"S","z":3},{"z":3}] : l'état est mis
-    à plat dans l'enveloppe et d écrit deux fois. pickle garde le partage. 21 documents tirés au hasard sur 573.
-    Le document ne dit pas que c'était le même dict : corriger demande un changement de FORMAT, décision de Baptiste.
+[FAIT W13 - 01/01/2027] Dict rendu par __getstate__ et tenu aussi ailleurs : partage perdu à la relecture [DAT-46]
+    Baptiste, 01/01/2027 18:22 : « oui, fais-le si l'écriture ne ralentit pas ».
+    Voir Notes/DONE/2027-01-01 - Etat partage par getstate.md.
 
 [FAIT W13 - 01/01/2027] __setstate__ qui modifie sur place un conteneur imbriqué de son état : renvois faux [DAT-47]
     Voir Notes/DONE/2027-01-01 - Etat modifie sur place par setstate.md.

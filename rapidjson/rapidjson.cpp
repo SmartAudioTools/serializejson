@@ -233,6 +233,7 @@ static PyObject* utcoffset_name = nullptr;
 static PyObject* is_infinite_name = nullptr;
 static PyObject* is_nan_name = nullptr;
 static PyObject* start_object_name = nullptr;
+static PyObject* etat_plat_name = nullptr;
 static PyObject* end_object_name = nullptr;
 static PyObject* default_name = nullptr;
 static PyObject* default_dict_name = nullptr;
@@ -953,6 +954,9 @@ struct PathTracker {
     // de conteneur temporaire réutilisé ne passe pas pour un doublon
     PtrMemo memo;
     bool memoContainers = false;
+    // état que default() vient d'aplatir, inscrit au mémo une fois écrit
+    // (encoder_memo_etat) ; réf FORTE, reprise au retour de default()
+    PyObject* etatAplati = nullptr;
     // > 0 sous les éléments d'un set/frozenset (DAT-12) : rien n'y devient
     // cible de $ref, car un set ne s'indexe pas à la relecture ; les $ref
     // SORTANTS (vers un objet déjà écrit ailleurs) restent permis
@@ -1059,6 +1063,43 @@ path_tracker_materialize(PathTracker* tracker)
     }
     tracker->firstUnregistered = tracker->segments.size();
     return parent;
+}
+
+// [DAT-46] état (dict) rendu à une classe à __setstate__ et tenu ailleurs :
+// renvoi vers lui s'il est déjà écrit EN ENTIER, sinon nullptr. Un ancêtre
+// encore ouvert se réécrit à plat : __setstate__ recevrait un dict inachevé
+static long
+sj_etat_deja_ecrit(PathTracker* tracker, PyObject* etat)   // noeud, ou -1
+{
+    auto it = tracker->memo.find(etat);
+    if (it == tracker->memo.end() || it->second < 0)
+        return -1;
+    const long noeud = it->second;
+    const PathNode& node = tracker->nodes[noeud];
+    const bool virtuel = node.kind == PathSegment::ATTR
+        && node.key == "__dict__";   // ouvert si son objet l'est
+    if (virtuel && node.parent < 0)
+        return -1;
+    for (int ouvert : tracker->registered)
+        if (ouvert == noeud || (virtuel && ouvert == node.parent))
+            return -1;
+    return noeud;
+}
+
+// inscrit l'état une fois écrit à plat : « <chemin de l'objet>.__state__ »
+static void
+sj_inscrit_etat(PathTracker* tracker, PyObject* etat)
+{
+    if (tracker->memo.find(etat) != tracker->memo.end())
+        return;
+    PathNode node;
+    node.parent = (int) path_tracker_materialize(tracker);
+    node.kind = PathSegment::ATTR;
+    node.key = "__state__";
+    node.index = 0;
+    tracker->nodes.push_back(std::move(node));
+    tracker->memo.emplace(etat, (long) tracker->nodes.size() - 1);
+    Py_INCREF(etat);
 }
 
 // ajoute path à ref_ en l'échappant pour une chaîne JSON : une clé de dict
@@ -2145,6 +2186,9 @@ sj_suit_ref_path(const char* path, Py_ssize_t length, PyObject* root,
                 ? nullptr : sj_arguments_ecrits(args, current, 2);
             PyObject* ecrit = etat == nullptr
                 ? nullptr : PyDict_GetItem(etat, key);
+            if (ecrit == nullptr && etat != nullptr && p - start == 9
+                && memcmp(start, "__state__", 9) == 0)
+                ecrit = PyDict_GetItem(etat, Py_Ellipsis);   // [DAT-46]
             if (ecrit != nullptr) {
                 if (p < end && ecrit == PyDict_GetItem(etat, state_key_name)) {
                     PyObject* copie = PyDict_GetItem(etat, Py_None);
@@ -2664,6 +2708,7 @@ struct PyHandler {
     PyObject* argsEnCours = nullptr;       // réf forte, enveloppe qui se ferme
     // de même pour l'état remis à __setstate__ : document à renvois [DAT-44]
     bool gardeEtats = false;
+    bool gardeEtatPlat = false;   // un renvoi « .__state__ » est possible
     PyObject* etatEnCours = nullptr;       // réf forte
     PyObject* decodeur = nullptr;          // empruntée : l'appelant la tient
     bool miseAJour = false;                // obj=, rehydrate=False
@@ -5145,6 +5190,9 @@ struct PyHandler {
         if (copie != nullptr && PyDict_SetItem(etat, Py_None, copie) < 0)
             Py_CLEAR(copie);
         Py_XDECREF(copie);
+        // à plat : le dict que __setstate__ reçoit, cible de « .__state__ »
+        if (entier == nullptr && gardeEtatPlat)   // [DAT-46]
+            PyDict_SetItem(etat, Py_Ellipsis, mapping);
         if (PyErr_Occurred()) {
             Py_DECREF(etat);
             return false;
@@ -5817,7 +5865,24 @@ struct PyHandler {
             if (decoderEndObject != nullptr) {
                 const bool renvoi = finis == nullptr && PyDict_CheckExact(mapping)
                     && PyDict_GetItem(mapping, ref_key_name) != nullptr;
+                // instance(**mapping) copie l'état : _inst_from_dict le détache
+                // et range ici celui que __setstate__ reçoit [DAT-46]
+                const bool plat = gardeEtatPlat && etatEnCours != nullptr
+                    && PyDict_GetItem(etatEnCours, Py_Ellipsis) != nullptr;
+                if (plat && PyObject_GenericSetAttr(decoderObject, etat_plat_name,
+                                                    etatEnCours) < 0) {
+                    Py_DECREF(mapping);
+                    return false;
+                }
                 replacement = PyObject_CallFunctionObjArgs(decoderEndObject, mapping, nullptr);
+                if (plat) {   // même après une erreur : le décodeur ressert
+                    PyObject *etype, *evalue, *etb;
+                    PyErr_Fetch(&etype, &evalue, &etb);
+                    if (PyObject_GenericSetAttr(decoderObject, etat_plat_name,
+                                                Py_None) < 0)
+                        PyErr_Clear();
+                    PyErr_Restore(etype, evalue, etb);
+                }
                 if (renvoi && replacement != nullptr) {
                     finis = PyObject_GetAttr(decoderObject, finis_name);
                     if (finis == nullptr)
@@ -7247,10 +7312,14 @@ static bool
 sj_contient(const char* texte, size_t n, const char* motif, size_t lg)
 {
     const char* fin = texte + n;
+    // « .__x__ » se cherche par son « _ » : un flottant aussi a un point
+    const size_t ancre = motif[0] == '.';
     for (const char* p = texte; (size_t) (fin - p) >= lg; p++) {
-        p = (const char*) memchr(p, motif[0], (size_t) (fin - p) - lg + 1);
+        p = (const char*) memchr(p + ancre, motif[ancre],
+                                 (size_t) (fin - p) - lg + 1);
         if (p == nullptr)
             return false;
+        p -= ancre;
         if (memcmp(p, motif, lg) == 0)
             return true;
     }
@@ -7280,6 +7349,9 @@ do_decode(PyObject* decoder, const char* jsonStr, Py_ssize_t jsonStrLen,
     handler.gardeEtats = decoder != nullptr
         && (jsonStr == nullptr
             || sj_contient(jsonStr, (size_t) jsonStrLen, "$ref\"", 5));
+    handler.gardeEtatPlat = handler.gardeEtats
+        && (jsonStr == nullptr
+            || sj_contient(jsonStr, (size_t) jsonStrLen, ".__state__", 10));
     handler.gardeArgs = handler.gardeEtats
         && (jsonStr == nullptr
             || sj_contient(jsonStr, (size_t) jsonStrLen, ".__init__", 9)
@@ -7571,7 +7643,7 @@ decoder_call_imbrique(PyObject* self, PyObject* args, PyObject* kwargs)
 {
     static const char* const volatils[] = {
         "_noeuds_faits", "_vivants_pris", "_renvois_connus", "_avec_renvois",
-        "_args_ecrits", "_etats_en_attente", "_finis"};
+        "_args_ecrits", "_etats_en_attente", "_finis", "_etat_plat"};
     PyObject* dict = PyObject_GenericGetDict(self, nullptr);
     if (dict == nullptr)
         return nullptr;
@@ -10359,6 +10431,23 @@ dumps_internal(
                                     Py_INCREF(state_obj);
                                 }
                             }
+                            // [DAT-46] tenu par un autre que l'objet et
+                            // cet appel : lui seul peut revenir
+                            const bool tenu = !is_real_dict && has_setstate
+                                && Py_REFCNT(state_obj) > 2
+                                && pathTracker->memoContainers
+                                && !pathTracker->sousEnsemble;
+                            if (tenu) {
+                                const long ecrit_la =
+                                    sj_etat_deja_ecrit(pathTracker, state_obj);
+                                if (ecrit_la >= 0) {
+                                    writer->Key("__state__", 9);
+                                    const std::string& ref_ =
+                                        sj_ref_json(pathTracker, ecrit_la);
+                                    writer->RawValue(ref_.data(), ref_.size());
+                                    state_done = true;
+                                }
+                            }
                             if (!state_done) {
                                 Py_ssize_t gs_pos = 0;
                                 PyObject* gs_key;
@@ -10382,6 +10471,8 @@ dumps_internal(
                                     PATH_POP()
                                     Py_DECREF(gs_key);
                                 }
+                                if (tenu && wrote_ok)
+                                    sj_inscrit_etat(pathTracker, state_obj);
                             }
                         }
                         attrsDict = saved_attrs_style;
@@ -10640,9 +10731,10 @@ dumps_internal(
                         && PyObject_IsTrue(state_obj) == 1) {
                         bool flat = PyDict_CheckExact(state_obj)
                             && !sj_state_key_reserved(state_obj);
-                        if (flat
+                        const bool has_setstate = flat
                             && PyObject_HasAttrString(
-                                (PyObject*) Py_TYPE(object), "__setstate__")) {
+                                (PyObject*) Py_TYPE(object), "__setstate__");
+                        if (has_setstate) {
                             Py_ssize_t key_pos = 0;
                             PyObject* key;
                             PyObject* val;
@@ -10698,6 +10790,23 @@ dumps_internal(
                                     Py_INCREF(state_obj);
                                 }
                             }
+                            // [DAT-46] tenu par un autre que l'objet et
+                            // cet appel : lui seul peut revenir
+                            const bool tenu = !is_real_dict && has_setstate
+                                && Py_REFCNT(state_obj) > 2
+                                && pathTracker->memoContainers
+                                && !pathTracker->sousEnsemble;
+                            if (tenu) {
+                                const long ecrit_la =
+                                    sj_etat_deja_ecrit(pathTracker, state_obj);
+                                if (ecrit_la >= 0) {
+                                    writer->Key("__state__", 9);
+                                    const std::string& ref_ =
+                                        sj_ref_json(pathTracker, ecrit_la);
+                                    writer->RawValue(ref_.data(), ref_.size());
+                                    state_done = true;
+                                }
+                            }
                             if (!state_done) {
                                 Py_ssize_t state_pos = 0;
                                 PyObject* state_key;
@@ -10726,6 +10835,8 @@ dumps_internal(
                                     PATH_POP()
                                     Py_DECREF(state_key);
                                 }
+                                if (tenu && wrote_ok)
+                                    sj_inscrit_etat(pathTracker, state_obj);
                             }
                         }
                     }
@@ -11095,9 +11206,15 @@ dumps_internal(
             }
         }
         PyObject* retval = PyObject_CallFunctionObjArgs(defaultFn, object, nullptr);
-        if (retval == nullptr)
+        PyObject* etat = nullptr;   // forte [DAT-46]
+        if (pathTracker)
+            std::swap(etat, pathTracker->etatAplati);
+        if (retval == nullptr) {
+            Py_XDECREF(etat);
             return false;
+        }
         if (Py_EnterRecursiveCall(" while JSONifying default function result")) {
+            Py_XDECREF(etat);
             Py_DECREF(retval);
             return false;
         }
@@ -11114,6 +11231,11 @@ dumps_internal(
             sj_next_dict_is_attrs_noplan = false;
         Py_LeaveRecursiveCall();
         Py_DECREF(retval);
+        if (etat != nullptr) {
+            if (r)
+                sj_inscrit_etat(pathTracker, etat);
+            Py_DECREF(etat);
+        }
         if (!r)
             return false;
     }
@@ -11370,6 +11492,25 @@ encoder_memo_state_dict(PyObject* self, PyObject* arg)
 }
 
 
+// État (dict) remis à __setstate__, que default() va aplatir : identifiant de
+// son chemin s'il est déjà écrit en entier, sinon None, et l'état sera inscrit
+// sous « <chemin de l'objet>.__state__ » une fois écrit [DAT-46]
+static PyObject*
+encoder_memo_etat(PyObject* self, PyObject* arg)
+{
+    PathTracker* tracker = ((EncoderObject*) self)->activePathTracker;
+    if (tracker == nullptr || !tracker->memoContainers
+        || tracker->sousEnsemble)
+        Py_RETURN_NONE;
+    const long noeud = sj_etat_deja_ecrit(tracker, arg);
+    if (noeud >= 0)
+        return PyLong_FromLong(noeud);
+    Py_INCREF(arg);
+    Py_XSETREF(tracker->etatAplati, arg);
+    Py_RETURN_NONE;
+}
+
+
 // identifiant de chemin mémorisé pour un dict/liste déjà écrit par le mémo
 // C++ (encoder memo_refs=True) ; None si inconnu — utile pour les Reference
 static PyObject*
@@ -11439,6 +11580,8 @@ static PyMethodDef encoder_methods[] = {
      "Identifiant O(1) du chemin courant, à repasser à json_path_from_id()."},
     {"json_path_from_id", (PyCFunction) sj_garde<encoder_json_path_from_id>, METH_O,
      "Chemin JSON correspondant à un identifiant retourné par json_path_id()."},
+    {"_memo_etat", (PyCFunction) sj_garde<encoder_memo_etat>, METH_O,
+     "node id of a state dict already written, or None (and memorise it)"},
     {"json_path_id_of", (PyCFunction) sj_garde<encoder_json_path_id_of>, METH_O,
      "Identifiant de chemin d'un dict/liste déjà écrit (mémo memo_refs), sinon None."},
     {"memo_state_dict", (PyCFunction) sj_garde<encoder_memo_state_dict>, METH_O,
@@ -14712,6 +14855,9 @@ module_exec(PyObject* m)
     if (start_object_name == nullptr)
         return -1;
 
+    etat_plat_name = PyUnicode_InternFromString("_etat_plat");
+    if (etat_plat_name == nullptr)
+        return -1;
     end_object_name = PyUnicode_InternFromString("end_object");
     if (end_object_name == nullptr)
         return -1;

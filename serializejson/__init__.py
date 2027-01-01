@@ -57,6 +57,7 @@ except Exception:  # pas KeyboardInterrupt [API-9]
 import builtins
 import os
 import sys
+from sys import getrefcount as _getrefcount
 import queue
 import re
 import threading
@@ -142,6 +143,7 @@ from .tools import (
     from_name,
     RenvoiAmbigu,
     _slots_pour_setstate,
+    _CLES_ENVELOPPE,
     etat_pour_setstate,
     _get_getters,
     _get_setters,
@@ -661,6 +663,16 @@ def _descripteur(fp):
 
 
 # --- CLASSES BASED API -------------------------------------------------------
+
+
+def _refs_etat_seul():
+    # sys.getrefcount d'une variable locale (il varie selon la version de
+    # Python), plus l'attribut de l'objet qui tient l'état
+    etat = {}
+    return _getrefcount(etat) + 1
+
+
+_REFS_ETAT_SEUL = _refs_etat_seul()
 
 
 class Encoder(rapidjson.Encoder):
@@ -2454,6 +2466,16 @@ class Encoder(rapidjson.Encoder):
                         )
                         return dictionnaire
                     self.memo_state_dict(state)
+                elif (_getrefcount(state) > _REFS_ETAT_SEUL
+                        and hasattr(type(inst), "__setstate__")):
+                    # [DAT-46] tenu ailleurs et déjà écrit : renvoi
+                    path_id = self._memo_etat(state)
+                    if path_id is not None:
+                        dictionnaire["__state__"] = rapidjson.RawString(
+                            '{"$ref": "%s"}' % self._echappe_chemin_ref(
+                                self.json_path_from_id(path_id))
+                        )
+                        return dictionnaire
                 dictionnaire.update(state)
         return dictionnaire
 
@@ -3172,6 +3194,8 @@ class Decoder(rapidjson.Decoder):
     _discarded = None
     # {id: noeud ouvert, ou son remplaçant}, remis à None à chaque lecture
     _finis = None
+    # état à plat de l'enveloppe remise à end_object, posé par le C [DAT-46]
+    _etat_plat = None
     # {id: vivant déjà adopté}, un seul rôle par lecture : créé et effacé par
     # le C (SjAdoptes) avant tout _construct qui a des `keys`
     _adoptes = None
@@ -3740,6 +3764,19 @@ class Decoder(rapidjson.Decoder):
             avance.arrete()
             avance.fil.join()
 
+    def _detache_etat(self, inst):
+        # cible d'un renvoi « .__state__ » : le dict même que __setstate__
+        # reçoit, gardé par le C ; instance(**inst) en ferait une copie
+        # [DAT-46]. Pris avant instance() : __setstate__ peut relire avec ce
+        # même décodeur
+        garde = self._etat_plat
+        self.__dict__["_etat_plat"] = None
+        inst = dict(inst)
+        garde[...] = inst["__state__"] = {
+            cle: inst.pop(cle) for cle in list(inst)
+            if cle not in _CLES_ENVELOPPE}
+        return inst
+
     def _inst_from_dict(self, inst):
         etat = inst.get("__state__")
         if (type(etat) is dict and len(etat) == 1
@@ -3758,7 +3795,8 @@ class Decoder(rapidjson.Decoder):
         if not isinstance(class_str, str):
             # instance déjà construite (mode rehydrate, ou $ref matérialisé) :
             # instance() l'adopte et lui applique l'état
-            return instance(**inst)
+            return instance(**(inst if self._etat_plat is None
+                               else self._detache_etat(inst)))
         autorisee = class_str in self._authorized_classes_strs
         valeur_type = None
         if autorisee and class_str == "type":
@@ -3797,7 +3835,8 @@ class Decoder(rapidjson.Decoder):
                         # l'argument None, écrit déballé ; instance() y
                         # lirait « pas d'argument »
                         inst[key] = (None,)
-            resultat = instance(**inst)
+            resultat = instance(**(inst if self._etat_plat is None
+                                   else self._detache_etat(inst)))
             if valeur_type is not None and valeur_type != "NoneType":
                 self._type_values_cache[valeur_type] = resultat
             return resultat
@@ -5038,8 +5077,7 @@ def _recette_frozenset(inst):
 
 # noms PORTEURS d'une enveloppe d'objet : un attribut ainsi nommé ne peut
 # pas être aplati à côté de l'étiquette (il l'écraserait au rechargement) —
-# l'état part alors sous "__state__". Filtre premier caractère : seules les
-# clés commençant par "_" ou "$" paient le test d'appartenance.
+# l'état part alors sous "__state__".
 _reserved_state_keys = frozenset(
     ("__class__", "__init__", "__new__", "__state__", "__items__",
      "__dict__", "$ref")
@@ -5047,11 +5085,7 @@ _reserved_state_keys = frozenset(
 
 
 def _state_has_reserved_key(state):
-    for key in state:
-        if type(key) is str and key and key[0] in "_$" \
-                and key in _reserved_state_keys:
-            return True
-    return False
+    return not _reserved_state_keys.isdisjoint(state)
 
 
 def all_keys_are_str(dict_):

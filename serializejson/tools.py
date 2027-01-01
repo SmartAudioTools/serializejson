@@ -1732,6 +1732,7 @@ def _from_name(path, accept_dict_as_object=False, materialize=None, brut=False,
 # __call__...) sortait du document [SEC-2]
 _DUNDERS_DE_CHEMIN = frozenset(
     ("__init__", "__new__", "__items__", "__state__", "__dict__"))
+_CLES_ENVELOPPE = _DUNDERS_DE_CHEMIN | {"__class__", "__initArgs__"}
 
 
 def _refuse_dunder(nom):
@@ -1797,6 +1798,12 @@ def _getattr(obj, attribut, accept_dict_as_object, materialize=None):
     _refuse_dunder(attribut)
     if type(obj) is _ArgumentsVivants:
         obj = obj.obj
+    if (attribut == "__state__" and isinstance(obj, dict)
+            and "__class__" in obj and "__state__" not in obj):
+        # enveloppe laissée en dict (classe non autorisée) : son état y est
+        # à plat [DAT-46]
+        return {cle: v for cle, v in obj.items()
+                if cle not in _CLES_ENVELOPPE}
     if accept_dict_as_object and type(obj) is dict :#and "__class__" in obj:
         try:
             return obj[attribut]
@@ -1847,6 +1854,9 @@ def _getattr(obj, attribut, accept_dict_as_object, materialize=None):
                     return getattr(obj, methode)()
             if attribut == "__items__":
                 return obj
+            if attribut == "__state__" and hasattr(obj, "__dict__"):
+                # la classe n'a plus de __setstate__ : l'état y a été posé
+                return obj.__dict__
             raise
 
 
